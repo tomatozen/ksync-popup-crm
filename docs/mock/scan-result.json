@@ -1,0 +1,17 @@
+{
+  "session_id": "REPLACE_WITH_SESSION_ID",
+  "scores": {
+    "hydration": 48, "barrier": 55, "redness": 61, "brightness": 77, "pigmentation": 80,
+    "texture": 72, "congestion": 81, "pores": 70, "oiliness": 83, "blemishes": 79,
+    "wrinkles": 84, "elasticity": 82, "eye": 76, "dark_circles": 74, "puffiness": 88
+  },
+  "concerns": [
+    { "axis": "hydration", "priority": 1 },
+    { "axis": "barrier", "priority": 2 },
+    { "axis": "redness", "priority": 3 }
+  ],
+  "ai_age_range": "25-29",
+  "skin_type": "dry",
+  "sync_score": 71,
+  "analyzed_at": "2026-12-05T18:04:12Z"
+}

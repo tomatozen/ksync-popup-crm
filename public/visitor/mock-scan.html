@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Mock face scan · K-SYNC test</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- 리허설 전용 모의 스캔 화면. 실제 얼굴 스캔 서비스가 받게 될 주소 값(session_id · visitor_id · code · env · return_url)을 그대로 받아 보여 주고,
+     모의 분석 · 추천 결과를 CRM에 넣은 뒤 return_url로 돌아간다. 카메라는 쓰지 않는다. 테스트 세션에서만 동작한다. -->
+<div id="app">
+  <header class="bar"><span class="pill">K-SYNC</span><span class="ev">Mock face scan</span></header>
+  <div class="testbar">Test mode · this stands in for the real scan service</div>
+  <main>
+    <h1>Mock face scan</h1>
+    <p class="lede">No camera here. Pick an outcome and we’ll send sample results to the CRM for this session.</p>
+    <div class="code"><span>Session code</span><b id="code">––––</b><small id="ids"></small></div>
+    <div class="actions">
+      <button type="button" class="btn" data-o="success">Simulate a successful scan</button>
+      <button type="button" class="btn ghost" data-o="fail">Simulate a failed scan</button>
+    </div>
+    <p class="err" role="alert" id="err"></p>
+  </main>
+</div>
+<script>
+  var p = new URLSearchParams(location.search), sid = p.get('session_id'), back = '/start/?done=1';
+  try { var u = new URL(p.get('return_url') || back, location.origin); if (u.origin === location.origin) back = u.href; } catch (e) {}
+  document.getElementById('code').textContent = p.get('code') || '––––';
+  document.getElementById('ids').textContent = 'session_id ' + (sid || 'missing') + ' · visitor_id ' + (p.get('visitor_id') || 'missing');
+  document.querySelectorAll('[data-o]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      fetch('/v/mock-scan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session_id: sid, outcome: b.dataset.o }) })
+        .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'failed'); location.href = back; }); })
+        .catch(function (e) { document.getElementById('err').textContent = 'Mock scan didn’t run: ' + e.message; });
+    });
+  });
+</script>
+</body>
+</html>

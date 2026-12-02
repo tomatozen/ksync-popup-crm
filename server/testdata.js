@@ -31,7 +31,7 @@ export function clearTest(q) {
     const ids = q.all("SELECT id FROM sessions WHERE env = 'test'").map(r => r.id);
     for (const id of ids) q.run('DELETE FROM session_scores WHERE session_id = ?', id);
     let removed = ids.length;
-    for (const t of ['sessions', 'declines', 'recommendations', 'exclusions', 'track', 'samples', 'reactions', 'purchases', 'feedback', 'feedback_topics', 'conversions', 'inventory_moves']) removed += q.run(`DELETE FROM ${t} WHERE env = 'test'`).changes;
+    for (const t of ['sessions', 'declines', 'recommendations', 'exclusions', 'track', 'samples', 'reactions', 'purchases', 'feedback', 'feedback_topics', 'conversions', 'inventory_moves', 'visitors', 'consents', 'survey_answers']) removed += q.run(`DELETE FROM ${t} WHERE env = 'test'`).changes;
     const tb = q.all('SELECT id FROM brands WHERE is_test = 1').map(r => r.id);
     for (const b of tb) {
       for (const p of q.all('SELECT id FROM products WHERE brand_id = ?', b)) q.run('DELETE FROM inventory WHERE product_id = ?', p.id);

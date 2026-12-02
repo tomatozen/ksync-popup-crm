@@ -10,6 +10,8 @@ import { openDb, now, hashPassword, checkPassword } from './db.js';
 import { overview, productsTable, brandReport, reportCsv, loadFacts } from './metrics.js';
 import { seedTest, clearTest } from './testdata.js';
 import { productPage, notFoundPage } from './visitor.js';
+import { registerOnboarding, stagesOf, STAGES } from './onboarding.js';
+import { SURVEY, surveyLabel } from './survey.js';
 import { AXIS_KEYS, AGE_GROUPS, GENDERS, REACTIONS, FEEDBACK_KINDS } from '../public/shared/labels.js';
 
 // 기존 K-SYNC 읽기의 항목 가중치. 부스 앱이 1순위 항목을 보내지 않았을 때만, 같은 규칙(가중치 × 부족분)으로 채운다.
@@ -25,18 +27,20 @@ const ageGroupOf = v => {
 const clean = (v, max = 300) => (v == null ? null : String(v).trim().slice(0, max) || null);
 const int = (v, d = null) => (Number.isFinite(Number(v)) && v !== '' && v != null ? Math.trunc(Number(v)) : d);
 const num = (v, d = null) => (Number.isFinite(Number(v)) && v !== '' && v != null ? Number(v) : d);
+const isoOrNow = v => { const t = Date.parse(v); return typeof v === 'string' && Number.isFinite(t) && t <= Date.now() + 300000 ? new Date(t).toISOString() : now(); };
 const slug = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
 
 export function createApp(q = openDb()) {
   const app = new Hono();
   const mode = () => q.setting('mode') === 'live' ? 'live' : 'test';
   const publicUrl = c => (process.env.PUBLIC_URL || new URL(c.req.url).origin).replace(/\/$/, '');
-  const productByCode = code => q.get('SELECT p.*, b.name AS brand_name, b.is_test AS brand_test FROM products p JOIN brands b ON b.id = p.brand_id WHERE p.code = ? AND p.active = 1 AND b.active = 1', slug(code));
-  const productById = id => q.get('SELECT p.*, b.name AS brand_name, b.is_test AS brand_test FROM products p JOIN brands b ON b.id = p.brand_id WHERE p.id = ?', int(id, -1));
+  const productByCode = code => q.get('SELECT p.*, b.name AS brand_name, b.code AS brand_code, b.is_test AS brand_test FROM products p JOIN brands b ON b.id = p.brand_id WHERE p.code = ? AND p.active = 1 AND b.active = 1', slug(code));
+  const productById = id => q.get('SELECT p.*, b.name AS brand_name, b.code AS brand_code, b.is_test AS brand_test FROM products p JOIN brands b ON b.id = p.brand_id WHERE p.id = ?', int(id, -1));
   // 테스트 브랜드의 제품 기록은 항상 테스트 쪽에 쌓여 실전 집계에 섞이지 않는다
   const envFor = (product, session) => (product?.brand_test ? 'test' : session?.env || mode());
   const body = async c => { try { return await c.req.json(); } catch { return {}; } };
   const bad = (c, msg, status = 400) => c.json({ error: msg }, status);
+  const isHttps = c => new URL(c.req.url).protocol === 'https:' || c.req.header('x-forwarded-proto') === 'https';
 
   app.onError((err, c) => { console.error(err); return c.json({ error: '서버 오류가 발생했습니다.' }, 500); });
 
@@ -46,21 +50,37 @@ export function createApp(q = openDb()) {
     if (c.req.header('x-ksync-key') !== q.setting('ingest_key')) return bad(c, 'invalid ingest key', 401);
     await next();
   });
+  // 같은 Idempotency-Key로 다시 온 요청은 처리하지 않고 처음 응답을 그대로 돌려준다
+  app.use('/api/ingest/*', async (c, next) => {
+    const key = c.req.method === 'POST' ? clean(c.req.header('idempotency-key'), 120) : null;
+    if (!key) return next();
+    const path = new URL(c.req.url).pathname;
+    const hit = q.get('SELECT status, response FROM idempotency WHERE key = ? AND path = ?', key, path);
+    if (hit) return c.body(hit.response, hit.status, { 'content-type': 'application/json', 'idempotent-replay': 'true' });
+    await next();
+    if (c.res.status < 500) {
+      q.run('INSERT OR IGNORE INTO idempotency(key, path, status, response, created_at) VALUES(?,?,?,?,?)', key, path, c.res.status, await c.res.clone().text(), now());
+      q.run('DELETE FROM idempotency WHERE created_at < ?', new Date(Date.now() - 2 * 864e5).toISOString());
+    }
+  });
 
   app.get('/api/ingest/catalog', c => c.json({
     mode: mode(),
-    products: q.all('SELECT p.code, p.name, p.volume, p.price_usd, p.shelf_cell, p.role_axes, b.name AS brand, b.is_test FROM products p JOIN brands b ON b.id = p.brand_id WHERE p.active = 1 AND b.active = 1')
+    products: q.all('SELECT p.id, p.code, p.name, p.volume, p.price_usd, p.shelf_cell, p.role_axes, p.key_ingredients, p.brand_id, b.code AS brand_code, b.name AS brand, b.is_test FROM products p JOIN brands b ON b.id = p.brand_id WHERE p.active = 1 AND b.active = 1')
       .filter(p => mode() === 'test' || !p.is_test).map(p => ({ ...p, qr_url: `${publicUrl(c)}/q/${p.code}` })),
   }));
 
+  const newCode = env => {
+    let code;
+    do { code = Array.from(randomBytes(4), x => CODE_ALPHABET[x % CODE_ALPHABET.length]).join(''); }
+    while (q.get('SELECT 1 FROM sessions WHERE code = ? AND env = ?', code, env));
+    return code;
+  };
   app.post('/api/ingest/session', async c => {
     const b = await body(c);
     const env = b.test ? 'test' : mode();
     if (b.consent !== true) { q.run('INSERT INTO declines(ts, env) VALUES(?, ?)', now(), env); return c.json({ ok: true, session_id: null, code: null }); }
-    const id = randomBytes(9).toString('hex');
-    let code;
-    do { code = Array.from(randomBytes(4), x => CODE_ALPHABET[x % CODE_ALPHABET.length]).join(''); }
-    while (q.get('SELECT 1 FROM sessions WHERE code = ? AND env = ?', code, env));
+    const id = randomBytes(9).toString('hex'), code = newCode(env);
     const gender = GENDERS.includes(b.gender) ? b.gender : null;   // 성별은 고객이 직접 고른 값만 받는다
     q.run('INSERT INTO sessions(id, code, env, started_at, device, consent, consent_version, gender) VALUES(?,?,?,?,?,1,?,?)', id, code, env, now(), clean(b.device, 40), q.setting('consent_version'), gender);
     return c.json({ ok: true, session_id: id, code, env });
@@ -68,42 +88,83 @@ export function createApp(q = openDb()) {
 
   const liveSession = id => (typeof id === 'string' ? q.get('SELECT * FROM sessions WHERE id = ? AND consent = 1', id) : null);
 
-  app.post('/api/ingest/read', async c => {
-    const b = await body(c), s = liveSession(b.session_id);
-    if (!s) return bad(c, 'unknown session', 404);
+  // 얼굴 분석 결과 저장. 같은 세션으로 다시 보내면 덮어쓰므로 재시도해도 결과가 같다. 이미지 항목은 받아도 저장하지 않는다.
+  const saveRead = (s, b) => {
     const scores = {};
     for (const k of AXIS_KEYS) { const v = b.scores?.[k]?.value ?? b.scores?.[k]; if (Number.isFinite(Number(v)) && v != null) scores[k] = Math.max(0, Math.min(100, Math.round(Number(v)))); }
-    if (!Object.keys(scores).length) return bad(c, 'scores required');
-    const top = AXIS_KEYS.includes(b.top_axis) ? b.top_axis : topAxisOf(scores);
-    const gender = GENDERS.includes(b.gender) ? b.gender : s.gender;
+    if (!Object.keys(scores).length) return null;
+    const seen = new Set();
+    const concerns = (Array.isArray(b.concerns) ? b.concerns : []).map((x, i) => ({ axis: typeof x === 'string' ? x : x?.axis, priority: int(x?.priority, i + 1) }))
+      .filter(x => AXIS_KEYS.includes(x.axis) && !seen.has(x.axis) && seen.add(x.axis)).sort((x, y) => x.priority - y.priority).map(x => x.axis);
+    const top = AXIS_KEYS.includes(b.top_axis) ? b.top_axis : concerns[0] || topAxisOf(scores);
+    // 성별은 고객이 직접 고른 값만 쓴다. 방문객 입력 화면에서 받은 값은 분석 서비스가 바꾸지 못한다.
+    const gender = s.source === 'onboarding' ? s.gender : GENDERS.includes(b.gender) ? b.gender : s.gender;
     q.tx(() => {
       q.run('DELETE FROM session_scores WHERE session_id = ?', s.id);
       for (const [k, v] of Object.entries(scores)) q.run('INSERT INTO session_scores(session_id, axis, score) VALUES(?,?,?)', s.id, k, v);
-      q.run('UPDATE sessions SET age_group = ?, skin_type = ?, top_axis = ?, sync_score = ?, is_sample_read = ?, gender = ?, read_at = ? WHERE id = ?',
-        ageGroupOf(b.age_range), clean(b.skin_type, 30), top, int(b.sync_score), b.sample ? 1 : 0, gender, now(), s.id);
+      q.run("UPDATE sessions SET age_group = ?, skin_type = ?, top_axis = ?, sync_score = ?, is_sample_read = ?, gender = ?, read_at = ?, concerns = ?, scan_status = 'completed', scan_error = NULL WHERE id = ?",
+        ageGroupOf(b.ai_age_range ?? b.age_range), clean(b.skin_type, 30), top, int(b.sync_score), b.sample ? 1 : 0, gender, isoOrNow(b.analyzed_at), concerns.length ? JSON.stringify(concerns) : null, s.id);
     });
-    return c.json({ ok: true, top_axis: top });
-  });
-
-  app.post('/api/ingest/recommendations', async c => {
+    return { ok: true, session_id: s.id, top_axis: top, concerns: concerns.length ? concerns : [top], scores_saved: Object.keys(scores).length };
+  };
+  app.post('/api/ingest/read', async c => {
     const b = await body(c), s = liveSession(b.session_id);
     if (!s) return bad(c, 'unknown session', 404);
-    const unknown = [];
+    const r = saveRead(s, b);
+    return r ? c.json(r) : bad(c, 'scores required');
+  });
+
+  // 추천 결과 저장. 제품은 CRM에 등록된 코드(또는 id)로만 받는다. 모르는 제품은 건너뛰고 응답에 알려 준다.
+  const saveRecs = (s, b, c) => {
+    const unknown = [], ts = isoOrNow(b.recommended_at);
+    const find = it => {
+      const p = it?.product_id != null ? productById(it.product_id) : productByCode(it?.product_code);
+      const why = !p || !p.active ? 'not_registered' : it.brand_code && slug(it.brand_code) !== p.brand_code ? 'brand_mismatch' : s.env === 'live' && p.brand_test ? 'test_product_in_live' : null;
+      if (why) unknown.push({ product_code: it?.product_code ?? null, product_id: it?.product_id ?? null, reason: why });
+      return why ? null : p;
+    };
+    let saved = 0, savedEx = 0;
     q.tx(() => {
       q.run('DELETE FROM recommendations WHERE session_id = ?', s.id);
       q.run('DELETE FROM exclusions WHERE session_id = ?', s.id);
+      const done = new Set();
       (Array.isArray(b.items) ? b.items : []).slice(0, 12).forEach((it, i) => {
-        const p = productByCode(it.product_code);
-        if (!p) return unknown.push(it.product_code);
+        const p = find(it);
+        if (!p || done.has(p.id)) return;
+        done.add(p.id); saved++;
         q.run('INSERT INTO recommendations(session_id, env, product_id, rank, reason_axis, reason_score, reason_text, created_at) VALUES(?,?,?,?,?,?,?,?)',
-          s.id, s.env, p.id, int(it.rank, i + 1), AXIS_KEYS.includes(it.reason_axis) ? it.reason_axis : null, int(it.reason_score), clean(it.reason_text, 400), now());
+          s.id, s.env, p.id, int(it.rank, i + 1), AXIS_KEYS.includes(it.reason_axis) ? it.reason_axis : null, int(it.reason_score), clean(it.reason_text, 400), ts);
       });
       (Array.isArray(b.excluded) ? b.excluded : []).slice(0, 12).forEach(it => {
-        const p = productByCode(it.product_code);
-        if (p) q.run('INSERT INTO exclusions(session_id, env, product_id, reason_text, created_at) VALUES(?,?,?,?,?)', s.id, s.env, p.id, clean(it.reason_text, 400), now());
+        const p = find(it);
+        if (p) { savedEx++; q.run('INSERT INTO exclusions(session_id, env, product_id, reason_text, created_at) VALUES(?,?,?,?,?)', s.id, s.env, p.id, clean(it.reason_text, 400), ts); }
       });
+      q.run('UPDATE sessions SET rec_at = ? WHERE id = ?', ts, s.id);
     });
-    return c.json({ ok: true, unknown_products: unknown, qr_base: `${publicUrl(c)}/q/`, session_code: s.code });
+    return { ok: true, session_id: s.id, saved, excluded_saved: savedEx, unknown_products: unknown.map(u => u.product_code ?? String(u.product_id)), rejected: unknown, qr_base: `${publicUrl(c)}/q/`, session_code: s.code };
+  };
+  app.post('/api/ingest/recommendations', async c => {
+    const b = await body(c), s = liveSession(b.session_id);
+    if (!s) return bad(c, 'unknown session', 404);
+    return c.json(saveRecs(s, b, c));
+  });
+
+  // 스캔 시작 · 실패 알림. 실패해도 앞에서 받은 동의 · 기본 정보 · 설문은 그대로 남는다.
+  app.post('/api/ingest/scan-status', async c => {
+    const b = await body(c), s = liveSession(b.session_id);
+    if (!s) return bad(c, 'unknown session', 404);
+    if (!['started', 'failed'].includes(b.status)) return bad(c, 'status must be started | failed');
+    if (!s.read_at) q.run('UPDATE sessions SET scan_status = ?, scan_error = ?, handoff_at = ifnull(handoff_at, ?) WHERE id = ?', b.status, b.status === 'failed' ? clean([b.error_code, b.message].filter(Boolean).join(': '), 200) : null, now(), s.id);
+    return c.json({ ok: true, session_id: s.id, scan_status: s.read_at ? 'completed' : b.status });
+  });
+
+  // 스캔 서비스가 방문객의 설문 응답을 참고할 수 있게 돌려준다. 닉네임 · 이메일 · 정확한 나이는 넘기지 않는다.
+  app.get('/api/ingest/session/:id', c => {
+    const s = liveSession(c.req.param('id'));
+    if (!s) return bad(c, 'unknown session', 404);
+    return c.json({ session_id: s.id, visitor_id: s.visitor_id, code: s.code, env: s.env, source: s.source, stage: stagesOf(s).current,
+      scan_status: s.scan_status, self_reported: { age_group: s.self_age_group, gender: s.gender },
+      survey: Object.fromEntries(q.all('SELECT question, answer FROM survey_answers WHERE session_id = ?', s.id).map(r => [r.question, JSON.parse(r.answer)])), survey_version: s.survey_version });
   });
 
   const saveReaction = (session, product, value, source, staffId = null) =>
@@ -196,7 +257,7 @@ export function createApp(q = openDb()) {
     const token = randomBytes(24).toString('hex');
     q.run('DELETE FROM auth_tokens WHERE expires_at < ?', now());
     q.run('INSERT INTO auth_tokens(token, user_id, expires_at) VALUES(?,?,?)', token, u.id, new Date(Date.now() + 14 * 864e5).toISOString());
-    setCookie(c, 'ks_admin', token, { httpOnly: true, sameSite: 'Lax', maxAge: 14 * 86400, path: '/', secure: new URL(c.req.url).protocol === 'https:' || c.req.header('x-forwarded-proto') === 'https' });
+    setCookie(c, 'ks_admin', token, { httpOnly: true, sameSite: 'Lax', maxAge: 14 * 86400, path: '/', secure: isHttps(c) });
     return c.json({ ok: true, user: { username: u.username, name: u.name, role: u.role } });
   });
   app.post('/api/auth/logout', c => { const t = getCookie(c, 'ks_admin'); if (t) q.run('DELETE FROM auth_tokens WHERE token = ?', t); deleteCookie(c, 'ks_admin', { path: '/' }); return c.json({ ok: true }); });
@@ -287,14 +348,21 @@ export function createApp(q = openDb()) {
   app.get('/api/admin/overview', c => c.json({ ...overview(q, range(c)), mode: mode(), settings: (({ ingest_key, ...s }) => s)(q.settings()) }));
   app.get('/api/admin/products', c => c.json({ rows: productsTable(q, range(c)), brands: q.all('SELECT * FROM brands ORDER BY name') }));
 
+  const journeyCounts = id => ({ recs: q.get('SELECT count(*) AS n FROM recommendations WHERE session_id = ?', id).n,
+    acts: q.get('SELECT (SELECT count(*) FROM samples WHERE session_id = ?1 AND voided = 0) + (SELECT count(*) FROM purchases WHERE session_id = ?1 AND voided = 0) + (SELECT count(*) FROM reactions WHERE session_id = ?1 AND voided = 0) AS n', id).n });
   app.get('/api/admin/visitors', c => {
     const r = range(c), F = loadFacts(q, r);
-    const all = q.all('SELECT * FROM sessions WHERE env = ? AND consent = 1 ORDER BY started_at DESC LIMIT 500', r.env).filter(s => (!r.from || s.started_at >= r.from) && (!r.to || s.started_at <= r.to));
+    // 동의 전에 멈춘 방문객 입력 세션도 진행 상태를 보기 위해 목록에 넣는다(집계에는 들어가지 않는다)
+    const all = q.all("SELECT s.*, v.nickname FROM sessions s LEFT JOIN visitors v ON v.id = s.visitor_id WHERE s.env = ? AND (s.consent = 1 OR s.source = 'onboarding') ORDER BY s.started_at DESC LIMIT 500", r.env).filter(s => (!r.from || s.started_at >= r.from) && (!r.to || s.started_at <= r.to));
     const cnt = (rows, id) => rows.filter(x => x.session_id === id).length;
     return c.json({
-      rows: all.map(s => ({ id: s.id, code: s.code, started_at: s.started_at, read: !!s.read_at, sample_read: !!s.is_sample_read, gender: s.gender, age_group: s.age_group, top_axis: s.top_axis, sync_score: s.sync_score,
-        recs: cnt(F.recs, s.id), views: cnt(F.track.filter(t => t.type !== 'link_click'), s.id), clicks: cnt(F.track.filter(t => t.type === 'link_click'), s.id), samples: cnt(F.samples, s.id), purchases: cnt(F.purchases, s.id), reactions: cnt(F.reactions, s.id) })),
-      declines: F.declines,
+      rows: all.map(s => {
+        const n = { recs: cnt(F.recs, s.id), samples: cnt(F.samples, s.id), purchases: cnt(F.purchases, s.id), reactions: cnt(F.reactions, s.id) };
+        const st = stagesOf(s, { recs: n.recs, acts: n.samples + n.purchases + n.reactions });
+        return { id: s.id, code: s.code, visitor_id: s.visitor_id, source: s.source, nickname: s.nickname, started_at: s.started_at, read: !!s.read_at, sample_read: !!s.is_sample_read, gender: s.gender, age_group: s.age_group, self_age_group: s.self_age_group, top_axis: s.top_axis, sync_score: s.sync_score,
+          stage: st.current, flag: st.flag, ...n, views: cnt(F.track.filter(t => t.type !== 'link_click'), s.id), clicks: cnt(F.track.filter(t => t.type === 'link_click'), s.id) };
+      }),
+      declines: F.declines, stages: STAGES,
     });
   });
   app.get('/api/admin/visitors/:id', c => {
@@ -302,18 +370,41 @@ export function createApp(q = openDb()) {
     if (!s) return bad(c, '방문객 기록을 찾지 못했습니다.', 404);
     const name = 'p.name AS product, b.name AS brand';
     const join = 'JOIN products p ON p.id = x.product_id JOIN brands b ON b.id = p.brand_id';
+    const mile = (ts, type, extra = {}) => (ts ? [{ ts, type, ...extra }] : []);
     const ev = [
+      ...mile(s.started_at, s.source === 'onboarding' ? 'onb_start' : 'booth_start'), ...mile(s.consent_at, 'consent'), ...mile(s.profile_at, 'profile'), ...mile(s.survey_at, 'survey'),
+      ...mile(s.handoff_at, 'handoff'), ...mile(s.read_at, 'scan'), ...mile(s.rec_at, 'recs'), ...mile(s.ended_at, 'end', { text: s.end_reason }),
       ...q.all(`SELECT x.ts, x.type, x.channel, ${name} FROM track x ${join} WHERE x.session_id = ?`, s.id),
       ...q.all(`SELECT x.ts, 'sample' AS type, x.qty, ${name} FROM samples x ${join} WHERE x.session_id = ? AND x.voided = 0`, s.id),
       ...q.all(`SELECT x.ts, 'purchase' AS type, x.qty, x.unit_price, ${name} FROM purchases x ${join} WHERE x.session_id = ? AND x.voided = 0`, s.id),
       ...q.all(`SELECT x.ts, 'reaction' AS type, x.value, x.source, ${name} FROM reactions x ${join} WHERE x.session_id = ? AND x.voided = 0`, s.id),
       ...q.all(`SELECT f.ts, 'feedback' AS type, t.text, t.kind FROM feedback f JOIN feedback_topics t ON t.id = f.topic_id WHERE f.session_id = ? AND f.voided = 0`, s.id),
     ].sort((a, b) => a.ts.localeCompare(b.ts));
+    const answers = new Map(q.all('SELECT question, answer, ts FROM survey_answers WHERE session_id = ?', s.id).map(r => [r.question, r]));
     return c.json({
       session: s, scores: q.all('SELECT axis, score FROM session_scores WHERE session_id = ?', s.id),
       recs: q.all(`SELECT x.rank, x.reason_axis, x.reason_score, x.reason_text, ${name} FROM recommendations x ${join} WHERE x.session_id = ? ORDER BY x.rank`, s.id),
       exclusions: q.all(`SELECT x.reason_text, ${name} FROM exclusions x ${join} WHERE x.session_id = ?`, s.id), events: ev,
+      // 개인정보는 관리자 권한에서만 내려간다(스태프 API · 리포트에는 없다)
+      profile: s.visitor_id ? q.get('SELECT id, nickname, age, email, marketing_opt_in, pii_deleted_at FROM visitors WHERE id = ?', s.visitor_id) || null : null,
+      consents: q.all('SELECT item, granted, version, ts FROM consents WHERE session_id = ? ORDER BY id', s.id),
+      survey: SURVEY.map(Q => { const a = answers.get(Q.key), v = a ? JSON.parse(a.answer) : null; return { key: Q.key, label: Q.ko, answered: !!a, ts: a?.ts || null, values: v == null ? [] : [].concat(v).map(x => surveyLabel(Q.key, x)) }; }),
+      stages: stagesOf(s, journeyCounts(s.id)),
     });
+  });
+  // 삭제 요청 대응: 닉네임 · 나이 · 이메일만 지우고 익명 행동 기록은 남긴다
+  app.delete('/api/admin/visitors/:id/pii', c => {
+    const s = q.get('SELECT visitor_id FROM sessions WHERE id = ?', c.req.param('id'));
+    if (!s?.visitor_id) return bad(c, '지울 개인정보가 없습니다.', 404);
+    q.run('UPDATE visitors SET nickname = NULL, age = NULL, email = NULL, marketing_opt_in = 0, pii_deleted_at = ? WHERE id = ?', now(), s.visitor_id);
+    return c.json({ ok: true });
+  });
+  // 이메일을 남긴 방문객 목록(결과 안내 · 수신 동의자 발송용). 관리자만 받을 수 있다.
+  app.get('/api/admin/contacts.csv', c => {
+    const r = range(c), cell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = q.all("SELECT s.code, v.nickname, v.email, v.marketing_opt_in, s.consent_at, s.consent_version FROM visitors v JOIN sessions s ON s.visitor_id = v.id WHERE v.env = ? AND v.email IS NOT NULL AND s.consent = 1 ORDER BY s.started_at", r.env);
+    const csv = '﻿' + [['session_code', 'nickname', 'email', 'marketing_opt_in', 'consent_at', 'consent_version'], ...rows.map(x => [x.code, x.nickname, x.email, x.marketing_opt_in ? 'yes' : 'no', x.consent_at, x.consent_version])].map(l => l.map(cell).join(',')).join('\r\n');
+    return c.body(csv, 200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="ksync-contacts-${r.env}.csv"`, 'cache-control': 'no-store' });
   });
 
   // 브랜드 · 제품 관리
@@ -398,13 +489,14 @@ export function createApp(q = openDb()) {
   });
 
   // 설정 · 사용자 · 테스트 데이터
-  const EDITABLE = ['mode', 'event_name', 'event_date', 'event_hours', 'event_venue', 'event_tz', 'utm_source', 'utm_medium', 'utm_campaign', 'consent_version'];
+  const EDITABLE = ['mode', 'event_name', 'event_date', 'event_hours', 'event_venue', 'event_tz', 'utm_source', 'utm_medium', 'utm_campaign', 'consent_version', 'scan_url', 'email_required', 'min_age', 'idle_seconds'];
   app.get('/api/admin/settings', c => c.json({ settings: q.settings(), users: q.all('SELECT id, username, name, role, created_at FROM users ORDER BY id'), public_url: publicUrl(c),
     counts: Object.fromEntries(['live', 'test'].map(e => [e, q.get('SELECT count(*) AS n FROM sessions WHERE env = ?', e).n])) }));
   app.post('/api/admin/settings', async c => {
     const b = await body(c);
     if (b.mode !== undefined && !['live', 'test'].includes(b.mode)) return bad(c, 'mode는 live 또는 test여야 합니다.');
-    for (const k of EDITABLE) if (b[k] !== undefined) q.setSetting(k, clean(b[k], 120) ?? '');
+    if (b.scan_url && httpUrl(String(b.scan_url).replace(/\{\w+\}/g, 'x')) === undefined) return bad(c, '얼굴 스캔 주소는 http:// 또는 https:// 로 시작해야 합니다.');
+    for (const k of EDITABLE) if (b[k] !== undefined) q.setSetting(k, clean(b[k], 400) ?? '');
     if (b.rotate_ingest_key) q.setSetting('ingest_key', 'ks_' + randomBytes(18).toString('hex'));
     return c.json({ ok: true, settings: q.settings() });
   });
@@ -425,11 +517,16 @@ export function createApp(q = openDb()) {
   app.post('/api/admin/test/seed', async c => { const n = int((await body(c)).visitors, 140); clearTest(q); return c.json({ ok: true, ...seedTest(q, n) }); });
   app.post('/api/admin/test/clear', c => c.json({ ok: true, ...clearTest(q) }));
 
+  registerOnboarding(app, { q, mode, publicUrl, body, bad, isHttps, newCode, liveSession, saveRead, saveRecs, visibleProducts });
+
   /* ── 정적 파일 ───────────────────────────────────────────────────── */
   const root = fileURLToPath(new URL('../public', import.meta.url));
   app.get('/', c => c.redirect('/admin/'));
   app.get('/favicon.ico', c => c.body(null, 204));
   app.use('/admin/*', serveStatic({ root }));
+  app.get('/start', c => c.redirect('/start/'));
+  app.use('/start/*', async (c, next) => { await next(); c.header('cache-control', 'no-store'); });
+  app.use('/start/*', serveStatic({ root, rewriteRequestPath: p => p.replace(/^\/start/, '/visitor') }));
   app.use('/shared/*', serveStatic({ root }));
   app.use('/sdk/*', cors({ origin: '*' }), serveStatic({ root }));
   return app;

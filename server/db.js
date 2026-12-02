@@ -73,9 +73,34 @@ CREATE TABLE IF NOT EXISTS inventory_moves (
   id INTEGER PRIMARY KEY, ts TEXT NOT NULL, env TEXT NOT NULL, product_id INTEGER NOT NULL, kind TEXT NOT NULL,
   delta INTEGER NOT NULL, note TEXT, staff_id INTEGER);
 
+-- 방문객이 직접 입력한 개인정보(닉네임·나이·이메일)는 이 표에만 둔다. 행동·분석 기록은 sessions 쪽에 있고 visitor_id로만 이어진다.
+CREATE TABLE IF NOT EXISTS visitors (
+  id TEXT PRIMARY KEY, env TEXT NOT NULL, created_at TEXT NOT NULL, nickname TEXT, age INTEGER, email TEXT,
+  marketing_opt_in INTEGER NOT NULL DEFAULT 0, updated_at TEXT, pii_deleted_at TEXT);
+CREATE TABLE IF NOT EXISTS consents (
+  id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, visitor_id TEXT, env TEXT NOT NULL, item TEXT NOT NULL,
+  granted INTEGER NOT NULL, version TEXT, ts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS consents_session ON consents(session_id);
+CREATE TABLE IF NOT EXISTS survey_answers (
+  session_id TEXT NOT NULL, env TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, ts TEXT NOT NULL,
+  PRIMARY KEY (session_id, question));
+-- 외부 서비스가 같은 요청을 다시 보냈을 때 처음 응답을 그대로 돌려주기 위한 기록
+CREATE TABLE IF NOT EXISTS idempotency (
+  key TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY (key, path));
+
 CREATE TABLE IF NOT EXISTS report_notes (
   brand_id INTEGER NOT NULL, lang TEXT NOT NULL, text TEXT, updated_at TEXT, PRIMARY KEY (brand_id, lang));
 `;
+
+// 기존 DB 파일에 칸만 더한다(있는 칸 · 데이터는 건드리지 않는다)
+const SESSION_COLUMNS = {
+  visitor_id: 'TEXT', source: "TEXT NOT NULL DEFAULT 'booth'",      // booth = 부스 앱이 만든 세션, onboarding = 방문객 입력 화면
+  consent_at: 'TEXT', profile_at: 'TEXT', survey_at: 'TEXT', handoff_at: 'TEXT', rec_at: 'TEXT', ended_at: 'TEXT', end_reason: 'TEXT',
+  scan_status: 'TEXT', scan_error: 'TEXT',                           // pending | started | completed | failed
+  self_age_group: 'TEXT', gender_self: 'TEXT',                       // 직접 입력한 값. age_group은 AI 추정값으로 따로 둔다
+  concerns: 'TEXT', survey_version: 'TEXT',
+};
 
 export const now = () => new Date().toISOString();
 export const hashPassword = (pw, salt = randomBytes(16).toString('hex')) =>
@@ -96,6 +121,10 @@ const DEFAULT_SETTINGS = {
   utm_medium: 'popup',
   utm_campaign: 'sf-popup-2026-12-05',
   consent_version: '2026-12-05.v1',
+  scan_url: '',                       // 얼굴 스캔 서비스 주소. 비어 있으면 테스트 모드에서는 모의 스캔 화면으로 간다
+  email_required: '0',                // 1이면 이메일 없이 다음으로 넘어갈 수 없다
+  min_age: '18',
+  idle_seconds: '120',                // 방문객 화면을 이 시간 동안 건드리지 않으면 초기화
 };
 
 export function openDb(path = process.env.DB_PATH || './data/ksync.db') {
@@ -103,6 +132,9 @@ export function openDb(path = process.env.DB_PATH || './data/ksync.db') {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 4000;');
   db.exec(SCHEMA);
+  const have = new Set(db.prepare('PRAGMA table_info(sessions)').all().map(r => r.name));
+  for (const [col, type] of Object.entries(SESSION_COLUMNS)) if (!have.has(col)) db.exec(`ALTER TABLE sessions ADD COLUMN ${col} ${type}`);
+  db.exec('CREATE INDEX IF NOT EXISTS sessions_visitor ON sessions(visitor_id)');
 
   const q = {
     all: (sql, ...p) => db.prepare(sql).all(...p),

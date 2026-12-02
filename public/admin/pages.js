@@ -41,28 +41,74 @@ async function overview(el) {
 }
 
 /* ── 방문객 ───────────────────────────────────────────────────────── */
+// 방문객 진행 단계. 괄호 안은 연동 문서 · API에서 쓰는 영문 이름이다.
+const STAGE_KO = { onboarding_started: '입력 시작', consent_completed: '동의 완료', profile_completed: '기본 정보 완료', survey_completed: '설문 완료', scan_pending: '스캔 대기', scan_completed: '스캔 완료', recommendation_completed: '추천 완료', experience_completed: '체험 완료' };
+const STAGE_EN = { onboarding_started: 'Onboarding Started', consent_completed: 'Consent Completed', profile_completed: 'Profile Completed', survey_completed: 'Survey Completed', scan_pending: 'Scan Pending', scan_completed: 'Scan Completed', recommendation_completed: 'Recommendation Completed', experience_completed: 'Experience Completed' };
+const FLAG_KO = { scan_failed: '스캔 실패', declined: '동의 거절', under_age: '나이 기준 미달', left_early: '중간 이탈' };
+const CONSENT_KO = { privacy: '개인정보 수집 · 이용', face_analysis: '얼굴 이미지 AI 피부 분석', brand_report: '익명 데이터 브랜드 리포트 활용', marketing_email: '마케팅 이메일 수신 (선택)' };
+const MILESTONE_KO = { onb_start: '입력 화면 시작', booth_start: '부스 앱 체험 시작', consent: '동의 완료', profile: '기본 정보 입력', survey: '설문 완료', handoff: '얼굴 스캔으로 이동', scan: '피부 분석 결과 수신', recs: '추천 결과 수신', end: '세션 종료' };
+const END_KO = { done: '완료 버튼', idle: '자리 비움 자동 초기화', reset: '처음부터 다시', replaced: '새 방문객 시작', declined: '동의 거절', under_age: '나이 기준 미달' };
+const GENDER_SELF_KO = { woman: '여성', man: '남성', nonbinary: '논바이너리', prefer_not: '응답 거부' };
+const stageTag = (stage, flag) => `<span class="tag ${stage === 'experience_completed' ? 'lime' : ['scan_completed', 'recommendation_completed'].includes(stage) ? 'pink' : ''}" title="${STAGE_EN[stage] || ''}">${STAGE_KO[stage] || stage}</span>${flag ? ` <span class="tag ${flag === 'scan_failed' ? 'warn' : 'off'}">${FLAG_KO[flag]}</span>` : ''}`;
+
 async function visitors(el) {
   const d = await api('/api/admin/visitors?' + scope());
-  el.innerHTML = `<section class="card"><h2>익명 방문객 기록 <small>${fmt.n(d.rows.length)}명 · 이름 · 연락처 · 얼굴 이미지는 저장하지 않습니다</small></h2>
-    ${table(['코드', '시작', '연령대', '성별', '1순위 고민', { t: '점수', num: 1 }, { t: '추천', num: 1 }, { t: 'QR · 상세', num: 1 }, { t: '클릭', num: 1 }, { t: '샘플', num: 1 }, { t: '구매', num: 1 }],
-      d.rows.map(s => `<tr class="click" data-id="${s.id}" tabindex="0"><td class="mono"><b>${esc(s.code)}</b></td><td class="mono nowrap">${fmt.dt(s.started_at)}</td><td>${s.age_group ? ageLabel(s.age_group) : '–'}</td><td>${s.gender ? genderLabel(s.gender) : '<span class="muted">선택 안 함</span>'}</td>
-        <td>${!s.read ? '<span class="tag off">읽기 미완료</span>' : s.sample_read ? '<span class="tag warn">샘플 읽기</span>' : esc(axisLabel(s.top_axis))}</td><td class="num">${s.sync_score ?? '–'}</td><td class="num">${s.recs}</td><td class="num">${s.views}</td><td class="num">${s.clicks}</td><td class="num">${s.samples}</td><td class="num">${s.purchases}</td></tr>`))}</section>`;
+  const byStage = Object.fromEntries(d.stages.map(k => [k, d.rows.filter(r => r.stage === k).length]));
+  el.innerHTML = `<section class="card" style="margin-bottom:16px"><h2>진행 상태 <small>방문객이 지금 어느 단계에 있는지 · 동의 거절 ${fmt.n(d.declines)}건</small></h2>
+      <div class="stagebar">${d.stages.map(k => `<div><b>${fmt.n(byStage[k])}</b><span>${STAGE_KO[k]}</span><small>${STAGE_EN[k]}</small></div>`).join('')}</div></section>
+    <section class="card"><h2>방문객 기록 <small>${fmt.n(d.rows.length)}명 · 줄을 누르면 한 사람의 전체 여정이 열립니다</small>
+      <a class="btn small" style="float:right" href="/api/admin/contacts.csv?${scope()}" title="이메일을 남긴 방문객만 · 관리자 전용">이메일 목록 CSV</a></h2>
+    ${table(['코드', '닉네임', '시작', '진행 상태', '연령대', '성별', '1순위 고민', { t: '추천', num: 1 }, { t: 'QR · 상세', num: 1 }, { t: '클릭', num: 1 }, { t: '샘플', num: 1 }, { t: '구매', num: 1 }],
+      d.rows.map(s => `<tr class="click" data-id="${s.id}" tabindex="0"><td class="mono"><b>${esc(s.code)}</b></td><td>${s.nickname ? esc(s.nickname) : '<span class="muted">–</span>'}</td><td class="mono nowrap">${fmt.dt(s.started_at)}</td><td class="nowrap">${stageTag(s.stage, s.flag)}</td>
+        <td class="nowrap">${s.age_group ? ageLabel(s.age_group) + ' <span class="muted small">AI</span>' : s.self_age_group ? ageLabel(s.self_age_group) + ' <span class="muted small">입력</span>' : '–'}</td><td>${s.gender ? genderLabel(s.gender) : '<span class="muted">–</span>'}</td>
+        <td>${s.sample_read ? '<span class="tag warn">샘플 읽기</span>' : s.read ? esc(axisLabel(s.top_axis)) : '<span class="muted">–</span>'}</td><td class="num">${s.recs}</td><td class="num">${s.views}</td><td class="num">${s.clicks}</td><td class="num">${s.samples}</td><td class="num">${s.purchases}</td></tr>`))}
+    <p class="muted small" style="margin:10px 0 0">닉네임 · 나이 · 이메일은 관리자 계정에서만 보입니다. 스태프 화면과 브랜드 리포트에는 나가지 않습니다. 얼굴 이미지는 저장하지 않습니다.</p></section>`;
   const open = async id => {
-    const v = await api('/api/admin/visitors/' + id), s = v.session;
+    const v = await api('/api/admin/visitors/' + id), s = v.session, p = v.profile, st = v.stages;
     $('.drawer')?.remove();
     const dr = document.createElement('aside'); dr.className = 'drawer';
     const sc = Object.fromEntries(v.scores.map(x => [x.axis, x.score]));
-    dr.innerHTML = `<div style="display:flex;gap:10px;align-items:center;margin-bottom:14px"><h2 style="font-size:22px">방문객 <span class="mono">${esc(s.code)}</span></h2><span class="tag ${s.env === 'test' ? 'lime' : ''}">${s.env === 'test' ? '테스트' : '실전'}</span><button class="btn small" style="margin-left:auto" data-x>닫기</button></div>
-      <p class="muted small" style="margin:0 0 14px">${fmt.dt(s.started_at)} 시작 · ${s.age_group ? ageLabel(s.age_group) + ' (AI 추정)' : '연령대 미추정'} · ${s.gender ? genderLabel(s.gender) + ' (직접 선택)' : '성별 선택 안 함'} · 동의 ${esc(s.consent_version || '')}</p>
-      <h3 style="margin-bottom:8px">15개 항목 점수 <span class="muted small" style="font-weight:400">점선 = 추천 기준선 68점</span></h3>
+    const row = (k, val) => `<div><dt>${k}</dt><dd>${val}</dd></div>`;
+    const none = '<span class="muted">–</span>';
+    const concerns = s.concerns ? JSON.parse(s.concerns) : s.top_axis ? [s.top_axis] : [];
+    const acts = v.events.filter(e => ['sample', 'purchase', 'reaction', 'feedback', 'qr_scan', 'detail_view', 'link_click'].includes(e.type));
+    dr.innerHTML = `<div style="display:flex;gap:10px;align-items:center;margin-bottom:6px"><h2 style="font-size:22px">방문객 <span class="mono">${esc(s.code)}</span></h2><span class="tag ${s.env === 'test' ? 'lime' : ''}">${s.env === 'test' ? '테스트' : '실전'}</span><button class="btn small" style="margin-left:auto" data-x>닫기</button></div>
+      <p class="muted small mono" style="margin:0 0 14px;word-break:break-all">session_id ${esc(s.id)}${s.visitor_id ? ` · visitor_id ${esc(s.visitor_id)}` : ''} · ${s.source === 'onboarding' ? '방문객 입력 화면' : '부스 앱'}</p>
+
+      <h3 style="margin-bottom:8px">진행 상태 ${st.flag ? `<span class="tag ${st.flag === 'scan_failed' ? 'warn' : 'off'}">${FLAG_KO[st.flag]}</span>` : ''}</h3>
+      <ol class="steps">${Object.keys(STAGE_KO).map(k => `<li class="${st.reached[k] ? 'on' : ''}${st.current === k ? ' now' : ''}"><b>${STAGE_KO[k]}</b><small>${STAGE_EN[k]}</small></li>`).join('')}</ol>
+      ${s.scan_error ? `<p class="small" style="margin:8px 0 0;color:#8a4b00">스캔 오류: ${esc(s.scan_error)}</p>` : ''}
+
+      <h3 style="margin:18px 0 8px">기본 정보 <span class="muted small" style="font-weight:400">방문객이 직접 입력 · 관리자만 열람</span></h3>
+      ${p ? `<dl class="kv">${p.pii_deleted_at ? row('개인정보', `삭제됨 (${fmt.dt(p.pii_deleted_at)})`) : `${row('닉네임', p.nickname ? esc(p.nickname) : none)}${row('나이', p.age != null ? `${p.age}세 (직접 입력)` : none)}${row('이메일', p.email ? esc(p.email) : none)}`}
+        ${row('성별', s.gender_self ? GENDER_SELF_KO[s.gender_self] + ' (직접 선택)' : s.gender ? genderLabel(s.gender) : none)}${row('AI 추정 연령대', s.age_group ? ageLabel(s.age_group) : none)}</dl>
+        ${p.pii_deleted_at || (!p.nickname && !p.email) ? '' : '<button class="btn small danger" data-pii style="margin-top:8px">개인정보 삭제</button>'}`
+        : `<dl class="kv">${row('입력 정보', '없음 (부스 앱 세션)')}${row('성별', s.gender ? genderLabel(s.gender) + ' (직접 선택)' : none)}${row('AI 추정 연령대', s.age_group ? ageLabel(s.age_group) : none)}</dl>`}
+
+      <h3 style="margin:18px 0 8px">개인정보 동의 <span class="muted small" style="font-weight:400">동의서 버전 ${esc(s.consent_version || '–')}</span></h3>
+      ${v.consents.length ? `<dl class="kv">${v.consents.map(c => row(CONSENT_KO[c.item] || c.item, `${c.granted ? '<span class="tag lime">동의</span>' : '<span class="tag off">동의 안 함</span>'} <span class="muted small mono">${fmt.dt(c.ts)}</span>`)).join('')}</dl>` : `<div class="empty">${s.consent ? '부스 앱에서 동의함 (항목별 기록 없음)' : '아직 동의하지 않았습니다.'}</div>`}
+
+      <h3 style="margin:18px 0 8px">피부 설문 응답 <span class="muted small" style="font-weight:400">${v.survey.filter(a => a.answered).length} / ${v.survey.length} 문항</span></h3>
+      <dl class="kv">${v.survey.map(a => row(a.label, a.answered ? a.values.map(esc).join(', ') : none)).join('')}</dl>
+
+      <h3 style="margin:18px 0 8px">AI 피부 분석 결과 <span class="muted small" style="font-weight:400">${s.read_at ? `${fmt.dt(s.read_at)} 분석 · 점선 = 추천 기준선 68점` : '아직 받지 못함'}</span></h3>
+      ${concerns.length ? `<p class="small" style="margin:0 0 8px">주요 고민 순위: ${concerns.map((k, i) => `<span class="tag ${i ? '' : 'pink'}">${i + 1}. ${esc(axisLabel(k))}</span>`).join(' ')}${s.sync_score != null ? ` · 종합 ${s.sync_score}점` : ''}</p>` : ''}
       <div class="scores bars">${AXES.filter(a => sc[a.key] != null).map(a => `<div class="brow${sc[a.key] < 68 ? ' low' : ''}" data-tip="${a.ko}: ${sc[a.key]}점${sc[a.key] < 68 ? ' (기준선 아래)' : ''}"><span>${a.ko}</span><span class="t"><span class="f" style="display:block;width:${sc[a.key]}%"></span></span><span class="n">${sc[a.key]}</span></div>`).join('') || '<div class="empty">점수 기록이 없습니다.</div>'}</div>
-      <h3 style="margin:18px 0 8px">추천 내역</h3>
+
+      <h3 style="margin:18px 0 8px">제품 추천 결과</h3>
       ${v.recs.map(r => `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><span class="tag pink">${r.rank}순위</span> <b>${esc(r.product)}</b> <span class="muted small">${esc(r.brand)}</span><div class="small" style="margin-top:3px">사유: ${esc(axisLabel(r.reason_axis))}${r.reason_score != null ? ` ${r.reason_score}점` : ''}${r.reason_text ? ` — “${esc(r.reason_text)}”` : ''}</div></div>`).join('') || '<div class="empty">추천 기록이 없습니다.</div>'}
-      ${v.exclusions.length ? `<h3 style="margin:18px 0 8px">제외된 제품</h3>${v.exclusions.map(r => `<div class="small" style="padding:6px 0;border-bottom:1px solid var(--line)"><b>${esc(r.product)}</b> — ${esc(r.reason_text || '사유 미기록')}</div>`).join('')}` : ''}
-      <h3 style="margin:18px 0 8px">행동 기록</h3>
-      <div class="feed" style="max-height:none">${v.events.map(e => `<div><time>${fmt.time(e.ts)}</time><span><b>${EVENT_KO[e.type] || e.type}</b> ${esc(e.product || e.text || '')}${e.channel ? ` · ${CH[e.channel]}` : ''}${e.value ? ` · ${reactionLabel(e.value)}` : ''}${e.qty > 1 ? ` × ${e.qty}` : ''}</span></div>`).join('') || '<div class="empty">체험 이후 기록이 없습니다.</div>'}</div>`;
+      ${v.exclusions.length ? `<h3 style="margin:18px 0 8px">추천에서 제외된 제품</h3>${v.exclusions.map(r => `<div class="small" style="padding:6px 0;border-bottom:1px solid var(--line)"><b>${esc(r.product)}</b> <span class="muted">${esc(r.brand)}</span> — ${esc(r.reason_text || '사유 미기록')}</div>`).join('')}` : ''}
+
+      <h3 style="margin:18px 0 8px">제품 체험 · 구매 <span class="muted small" style="font-weight:400">${acts.length}건</span></h3>
+      <div class="feed" style="max-height:none">${acts.map(e => `<div><time>${fmt.time(e.ts)}</time><span><b>${EVENT_KO[e.type] || e.type}</b> ${esc(e.product || e.text || '')}${e.channel ? ` · ${CH[e.channel]}` : ''}${e.value ? ` · ${reactionLabel(e.value)}` : ''}${e.qty > 1 ? ` × ${e.qty}` : ''}${e.type === 'purchase' && e.unit_price != null ? ` · ${fmt.usd(e.unit_price * (e.qty || 1))}` : ''}</span></div>`).join('') || '<div class="empty">아직 체험 · 구매 기록이 없습니다.</div>'}</div>
+
+      <h3 style="margin:18px 0 8px">전체 타임라인</h3>
+      <div class="feed" style="max-height:none">${v.events.map(e => MILESTONE_KO[e.type]
+        ? `<div class="ms"><time>${fmt.time(e.ts)}</time><span><b>${MILESTONE_KO[e.type]}</b>${e.type === 'end' && e.text ? ` · ${END_KO[e.text] || esc(e.text)}` : ''}</span></div>`
+        : `<div><time>${fmt.time(e.ts)}</time><span><b>${EVENT_KO[e.type] || e.type}</b> ${esc(e.product || e.text || '')}${e.channel ? ` · ${CH[e.channel]}` : ''}${e.value ? ` · ${reactionLabel(e.value)}` : ''}${e.qty > 1 ? ` × ${e.qty}` : ''}</span></div>`).join('')}</div>`;
     document.body.append(dr);
     $('[data-x]', dr).onclick = () => dr.remove();
+    $('[data-pii]', dr)?.addEventListener('click', () => confirmBox('개인정보 삭제', '이 방문객의 닉네임 · 나이 · 이메일을 지웁니다. 익명 피부 · 행동 기록은 집계를 위해 남습니다. 되돌릴 수 없습니다.', async () => { await api(`/api/admin/visitors/${id}/pii`, { method: 'DELETE' }); toast('개인정보를 지웠습니다.'); dr.remove(); visitors(el); }, { submit: '삭제', danger: true }));
     $('[data-x]', dr).focus();
   };
   $$('tr.click', el).forEach(tr => { tr.onclick = () => open(tr.dataset.id).catch(fail); tr.onkeydown = e => { if (e.key === 'Enter') tr.click(); }; });
@@ -214,6 +260,15 @@ async function settings(el, { rerender }) {
     <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" data-seed>가상 방문객 140명 채우기</button><button class="btn danger" data-clear>테스트 데이터 모두 지우기</button></div>
     <p class="muted small" style="margin:8px 0 0">가상 브랜드 2곳([TEST] 표시)과 가상 방문객을 테스트 쪽에만 만듭니다. 실전 데이터는 건드리지 않습니다.</p></section>
   <section class="card"><h2>행사 정보 · UTM</h2><form class="form" data-event><div class="row">${ev.map(([k, l]) => `<label class="f">${l}<input name="${k}" value="${esc(s[k] || '')}"></label>`).join('')}</div><div><button class="btn primary">저장</button></div></form></section>
+  <section class="card" style="grid-column:1/-1"><h2>방문객 입력 화면 · 얼굴 스캔 연결 <small>Welcome → 동의 → 기본 정보 → 설문 5단계 → 얼굴 스캔</small></h2>
+    <p class="small" style="margin:0 0 10px">방문객 화면 주소: <a class="mono" href="/start/" target="_blank" rel="noopener">${esc(d.public_url)}/start/</a> — 부스 태블릿에 띄우거나 입구 QR로 안내합니다. 지금 기록 모드(<b>${s.mode === 'live' ? '실전' : '테스트'}</b>)로 쌓입니다.</p>
+    <form class="form" data-onb><div class="row">
+      <label class="f" style="flex:2 1 360px">얼굴 스캔 서비스 주소<input name="scan_url" value="${esc(s.scan_url || '')}" placeholder="https://scan.example.com/start"><span class="h">설문이 끝나면 이 주소로 session_id · visitor_id · code · env · return_url을 붙여 보냅니다. 비워 두면 테스트 모드에서는 모의 스캔 화면으로, 실전 모드에서는 ‘스태프에게 코드 보여 주기’ 안내로 넘어갑니다.</span></label>
+      <label class="f">이메일 필수 여부<select name="email_required"><option value="0"${s.email_required === '1' ? '' : ' selected'}>선택 입력 (권장)</option><option value="1"${s.email_required === '1' ? ' selected' : ''}>필수 입력</option></select></label>
+      <label class="f">참여 가능 최소 나이<input name="min_age" inputmode="numeric" value="${esc(s.min_age || '18')}"></label>
+      <label class="f">자동 초기화까지(초)<input name="idle_seconds" inputmode="numeric" value="${esc(s.idle_seconds || '120')}"></label>
+    </div><div><button class="btn primary">저장</button></div></form>
+    <p class="muted small" style="margin:8px 0 0">스캔 서비스 개발자용 연동 문서는 저장소의 <code>docs/INTEGRATION_GUIDE.md</code>에 있습니다. 아래 연동 키와 주소를 함께 전달해 주세요.</p></section>
   <section class="card" style="grid-column:1/-1"><h2>부스 앱 연동 <small>기존 추천 로직은 그대로 두고, 결과만 보내는 방식</small></h2>
     <p class="small" style="margin:0 0 8px">연동 키: <code class="mono">${esc(s.ingest_key)}</code> <button class="btn small" data-rotate>새 키 발급</button> · 주소: <code class="mono">${esc(d.public_url)}</code></p>
     <pre class="mono small" style="background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;margin:0">${esc(snippet)}</pre>
@@ -222,7 +277,7 @@ async function settings(el, { rerender }) {
     ${table(['아이디', '이름', '권한', ''], d.users.map(u => `<tr><td class="mono">${esc(u.username)}</td><td>${esc(u.name || '')}</td><td>${u.role === 'admin' ? '<span class="tag pink">관리자</span>' : '<span class="tag">스태프</span>'}</td><td class="right">${u.id === store.user.id ? '<span class="muted small">나</span>' : `<button class="btn small danger" data-del-user="${u.id}">삭제</button>`}</td></tr>`))}
     <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button class="btn" data-add-user>사용자 추가</button><button class="btn" data-pw>내 비밀번호 변경</button></div></section>
   <section class="card"><h2>개인정보 처리 기준</h2><ul class="small" style="margin:0;padding-left:18px;line-height:1.8">
-    <li>동의하지 않은 방문객은 세션을 만들지 않고 거절 횟수만 셉니다.</li><li>얼굴 이미지, 이름, 연락처를 받는 칸이 없습니다.</li><li>성별은 고객이 직접 고른 값만 저장합니다.</li>
+    <li>필수 동의를 하지 않은 방문객은 기본 정보 · 설문을 받지 않고 거절 횟수만 셉니다.</li><li>얼굴 이미지와 실명 · 전화번호는 저장하지 않습니다.</li><li>닉네임 · 나이 · 이메일은 행동 기록과 다른 표에 두고 관리자만 볼 수 있습니다.</li><li>성별은 고객이 직접 고른 값만 저장합니다.</li>
     <li>브랜드 리포트 · CSV에는 집계만 나가고, 5명 미만 구간은 묶습니다.</li><li>구매 링크에는 UTM만 붙이고 세션 ID는 넘기지 않습니다.</li></ul></section></div>`;
   $$('[data-mode]', el).forEach(b => b.onclick = () => {
     if (b.dataset.mode === s.mode) return;
@@ -230,6 +285,7 @@ async function settings(el, { rerender }) {
       async () => { await api('/api/admin/settings', { method: 'POST', body: { mode: b.dataset.mode } }); store.mode = b.dataset.mode; store.env = null; rerender(); }, { submit: '전환' });
   });
   $('[data-event]', el).onsubmit = async e => { e.preventDefault(); try { await api('/api/admin/settings', { method: 'POST', body: Object.fromEntries(new FormData(e.target)) }); toast('저장했습니다.'); rerender(); } catch (err) { fail(err); } };
+  $('[data-onb]', el).onsubmit = async e => { e.preventDefault(); try { await api('/api/admin/settings', { method: 'POST', body: Object.fromEntries(new FormData(e.target)) }); toast('저장했습니다.'); rerender(); } catch (err) { fail(err); } };
   $('[data-seed]', el).onclick = () => confirmBox('가상 데이터 채우기', '기존 테스트 데이터를 지우고 가상 방문객 140명을 새로 만듭니다. 실전 데이터는 그대로입니다.', async () => { await api('/api/admin/test/seed', { method: 'POST', body: { visitors: 140 } }); store.env = 'test'; toast('테스트 데이터를 채웠습니다. 개요에서 ‘테스트’로 보고 있습니다.'); location.hash = '#/overview'; }, { submit: '채우기' });
   $('[data-clear]', el).onclick = () => confirmBox('테스트 데이터 지우기', '테스트 기록과 [TEST] 가상 브랜드를 모두 지웁니다. 실전 데이터는 그대로입니다.', async () => { await api('/api/admin/test/clear', { method: 'POST' }); toast('테스트 데이터를 지웠습니다.'); rerender(); }, { submit: '지우기', danger: true });
   $('[data-rotate]', el).onclick = () => confirmBox('연동 키 새로 발급', '기존 키는 바로 쓸 수 없게 됩니다. 부스 앱의 키도 함께 바꿔야 합니다.', async () => { await api('/api/admin/settings', { method: 'POST', body: { rotate_ingest_key: true } }); rerender(); }, { submit: '새 키 발급', danger: true });
