@@ -3,7 +3,7 @@ import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { cors } from 'hono/cors';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { openDb, now, hashPassword, checkPassword } from './db.js';
@@ -39,7 +39,8 @@ export function createApp(q = openDb()) {
   // 테스트 브랜드의 제품 기록은 항상 테스트 쪽에 쌓여 실전 집계에 섞이지 않는다
   const envFor = (product, session) => (product?.brand_test ? 'test' : session?.env || mode());
   const body = async c => { try { return await c.req.json(); } catch { return {}; } };
-  const bad = (c, msg, status = 400) => c.json({ error: msg }, status);
+  // 영문 사유(연동 API)에는 기계가 읽을 code와 재시도 가능 여부를 함께 준다
+  const bad = (c, msg, status = 400) => c.json(/^[\x20-\x7e]+$/.test(msg) ? { error: msg, code: msg.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, ''), retryable: status >= 500 || status === 429 } : { error: msg }, status);
   const isHttps = c => new URL(c.req.url).protocol === 'https:' || c.req.header('x-forwarded-proto') === 'https';
 
   app.onError((err, c) => { console.error(err); return c.json({ error: '서버 오류가 발생했습니다.' }, 500); });
@@ -55,11 +56,13 @@ export function createApp(q = openDb()) {
     const key = c.req.method === 'POST' ? clean(c.req.header('idempotency-key'), 120) : null;
     if (!key) return next();
     const path = new URL(c.req.url).pathname;
-    const hit = q.get('SELECT status, response FROM idempotency WHERE key = ? AND path = ?', key, path);
+    const hash = createHash('sha256').update(await c.req.text()).digest('hex');
+    const hit = q.get('SELECT status, response, body_hash FROM idempotency WHERE key = ? AND path = ?', key, path);
+    if (hit && hit.body_hash && hit.body_hash !== hash) return bad(c, 'idempotency key reused with a different payload', 409);
     if (hit) return c.body(hit.response, hit.status, { 'content-type': 'application/json', 'idempotent-replay': 'true' });
     await next();
     if (c.res.status < 500) {
-      q.run('INSERT OR IGNORE INTO idempotency(key, path, status, response, created_at) VALUES(?,?,?,?,?)', key, path, c.res.status, await c.res.clone().text(), now());
+      q.run('INSERT OR IGNORE INTO idempotency(key, path, body_hash, status, response, created_at) VALUES(?,?,?,?,?,?)', key, path, hash, c.res.status, await c.res.clone().text(), now());
       q.run('DELETE FROM idempotency WHERE created_at < ?', new Date(Date.now() - 2 * 864e5).toISOString());
     }
   });
@@ -88,28 +91,32 @@ export function createApp(q = openDb()) {
 
   const liveSession = id => (typeof id === 'string' ? q.get('SELECT * FROM sessions WHERE id = ? AND consent = 1', id) : null);
 
+  // 실전 세션에는 모의(mock) 결과를 받지 않는다
+  const mockInLive = (s, b) => s.env === 'live' && [b.schema_version, b.model_version, b.algorithm_version].some(v => /^mock/i.test(String(v ?? '')));
   // 얼굴 분석 결과 저장. 같은 세션으로 다시 보내면 덮어쓰므로 재시도해도 결과가 같다. 이미지 항목은 받아도 저장하지 않는다.
   const saveRead = (s, b) => {
     const scores = {};
     for (const k of AXIS_KEYS) { const v = b.scores?.[k]?.value ?? b.scores?.[k]; if (Number.isFinite(Number(v)) && v != null) scores[k] = Math.max(0, Math.min(100, Math.round(Number(v)))); }
     if (!Object.keys(scores).length) return null;
     const seen = new Set();
-    const concerns = (Array.isArray(b.concerns) ? b.concerns : []).map((x, i) => ({ axis: typeof x === 'string' ? x : x?.axis, priority: int(x?.priority, i + 1) }))
+    const concerns = [b.concerns, b.priority_concerns].find(Array.isArray)?.map((x, i) => ({ axis: typeof x === 'string' ? x : x?.axis ?? x?.metric, priority: int(x?.priority ?? x?.rank, i + 1) })) ?? [];
+    const ranked = concerns
       .filter(x => AXIS_KEYS.includes(x.axis) && !seen.has(x.axis) && seen.add(x.axis)).sort((x, y) => x.priority - y.priority).map(x => x.axis);
-    const top = AXIS_KEYS.includes(b.top_axis) ? b.top_axis : concerns[0] || topAxisOf(scores);
+    const top = AXIS_KEYS.includes(b.top_axis) ? b.top_axis : ranked[0] || topAxisOf(scores);
     // 성별은 고객이 직접 고른 값만 쓴다. 방문객 입력 화면에서 받은 값은 분석 서비스가 바꾸지 못한다.
     const gender = s.source === 'onboarding' ? s.gender : GENDERS.includes(b.gender) ? b.gender : s.gender;
     q.tx(() => {
       q.run('DELETE FROM session_scores WHERE session_id = ?', s.id);
       for (const [k, v] of Object.entries(scores)) q.run('INSERT INTO session_scores(session_id, axis, score) VALUES(?,?,?)', s.id, k, v);
-      q.run("UPDATE sessions SET age_group = ?, skin_type = ?, top_axis = ?, sync_score = ?, is_sample_read = ?, gender = ?, read_at = ?, concerns = ?, scan_status = 'completed', scan_error = NULL WHERE id = ?",
-        ageGroupOf(b.ai_age_range ?? b.age_range), clean(b.skin_type, 30), top, int(b.sync_score), b.sample ? 1 : 0, gender, isoOrNow(b.analyzed_at), concerns.length ? JSON.stringify(concerns) : null, s.id);
+      q.run("UPDATE sessions SET age_group = ?, skin_type = ?, top_axis = ?, sync_score = ?, is_sample_read = ?, gender = ?, read_at = ?, concerns = ?, scan_schema_version = ?, scan_model_version = ?, scan_status = 'completed', scan_error = NULL WHERE id = ?",
+        ageGroupOf(b.ai_age_range ?? b.estimated_age_band ?? b.age_range), clean(b.skin_type, 30), top, int(b.sync_score), b.sample ? 1 : 0, gender, isoOrNow(b.analyzed_at), ranked.length ? JSON.stringify(ranked) : null, clean(b.schema_version, 40), clean(b.model_version, 60), s.id);
     });
-    return { ok: true, session_id: s.id, top_axis: top, concerns: concerns.length ? concerns : [top], scores_saved: Object.keys(scores).length };
+    return { ok: true, session_id: s.id, top_axis: top, concerns: ranked.length ? ranked : [top], scores_saved: Object.keys(scores).length };
   };
   app.post('/api/ingest/read', async c => {
     const b = await body(c), s = liveSession(b.session_id);
     if (!s) return bad(c, 'unknown session', 404);
+    if (mockInLive(s, b)) return bad(c, 'mock data is not accepted for live sessions', 422);
     const r = saveRead(s, b);
     return r ? c.json(r) : bad(c, 'scores required');
   });
@@ -118,8 +125,10 @@ export function createApp(q = openDb()) {
   const saveRecs = (s, b, c) => {
     const unknown = [], ts = isoOrNow(b.recommended_at);
     const find = it => {
-      const p = it?.product_id != null ? productById(it.product_id) : productByCode(it?.product_code);
-      const why = !p || !p.active ? 'not_registered' : it.brand_code && slug(it.brand_code) !== p.brand_code ? 'brand_mismatch' : s.env === 'live' && p.brand_test ? 'test_product_in_live' : null;
+      // product_id가 숫자면 CRM 제품 id, 아니면 제품 코드로 본다
+      const p = it?.product_id != null && /^\d+$/.test(String(it.product_id)) ? productById(it.product_id) : productByCode(it?.product_code ?? it?.product_id);
+      const brandOff = (it?.brand_code && slug(it.brand_code) !== p?.brand_code) || (it?.brand_id != null && (/^\d+$/.test(String(it.brand_id)) ? Number(it.brand_id) !== p?.brand_id : slug(it.brand_id) !== p?.brand_code));
+      const why = !p || !p.active ? 'not_registered' : brandOff ? 'brand_mismatch' : s.env === 'live' && p.brand_test ? 'test_product_in_live' : null;
       if (why) unknown.push({ product_code: it?.product_code ?? null, product_id: it?.product_id ?? null, reason: why });
       return why ? null : p;
     };
@@ -132,20 +141,24 @@ export function createApp(q = openDb()) {
         const p = find(it);
         if (!p || done.has(p.id)) return;
         done.add(p.id); saved++;
-        q.run('INSERT INTO recommendations(session_id, env, product_id, rank, reason_axis, reason_score, reason_text, created_at) VALUES(?,?,?,?,?,?,?,?)',
-          s.id, s.env, p.id, int(it.rank, i + 1), AXIS_KEYS.includes(it.reason_axis) ? it.reason_axis : null, int(it.reason_score), clean(it.reason_text, 400), ts);
+        // 사유가 여러 개면 첫 번째를 대표 사유(리포트의 추천 사유 분포)로 쓰고, 전체는 그대로 보관한다
+        const reasons = (Array.isArray(it.reasons) ? it.reasons : []).slice(0, 6).map(r => ({ axis: r?.axis ?? r?.metric, score: int(r?.score), reason_code: clean(r?.reason_code, 40) })).filter(r => AXIS_KEYS.includes(r.axis));
+        const axis = AXIS_KEYS.includes(it.reason_axis) ? it.reason_axis : reasons[0]?.axis ?? null;
+        q.run('INSERT INTO recommendations(session_id, env, product_id, rank, reason_axis, reason_score, reason_text, reasons, created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+          s.id, s.env, p.id, int(it.rank, i + 1), axis, int(it.reason_score) ?? reasons.find(r => r.axis === axis)?.score ?? null, clean(it.reason_text, 400), reasons.length ? JSON.stringify(reasons) : null, ts);
       });
-      (Array.isArray(b.excluded) ? b.excluded : []).slice(0, 12).forEach(it => {
+      (Array.isArray(b.excluded) ? b.excluded : Array.isArray(b.excluded_items) ? b.excluded_items : []).slice(0, 12).forEach(it => {
         const p = find(it);
         if (p) { savedEx++; q.run('INSERT INTO exclusions(session_id, env, product_id, reason_text, created_at) VALUES(?,?,?,?,?)', s.id, s.env, p.id, clean(it.reason_text, 400), ts); }
       });
-      q.run('UPDATE sessions SET rec_at = ? WHERE id = ?', ts, s.id);
+      q.run('UPDATE sessions SET rec_at = ?, rec_algorithm_version = ?, rec_none_reason = ? WHERE id = ?', ts, clean(b.algorithm_version, 60), saved ? null : clean(b.no_recommendation_reason, 200), s.id);
     });
     return { ok: true, session_id: s.id, saved, excluded_saved: savedEx, unknown_products: unknown.map(u => u.product_code ?? String(u.product_id)), rejected: unknown, qr_base: `${publicUrl(c)}/q/`, session_code: s.code };
   };
   app.post('/api/ingest/recommendations', async c => {
     const b = await body(c), s = liveSession(b.session_id);
     if (!s) return bad(c, 'unknown session', 404);
+    if (mockInLive(s, b)) return bad(c, 'mock data is not accepted for live sessions', 422);
     return c.json(saveRecs(s, b, c));
   });
 
@@ -154,7 +167,7 @@ export function createApp(q = openDb()) {
     const b = await body(c), s = liveSession(b.session_id);
     if (!s) return bad(c, 'unknown session', 404);
     if (!['started', 'failed'].includes(b.status)) return bad(c, 'status must be started | failed');
-    if (!s.read_at) q.run('UPDATE sessions SET scan_status = ?, scan_error = ?, handoff_at = ifnull(handoff_at, ?) WHERE id = ?', b.status, b.status === 'failed' ? clean([b.error_code, b.message].filter(Boolean).join(': '), 200) : null, now(), s.id);
+    if (!s.read_at) q.run('UPDATE sessions SET scan_status = ?, scan_error = ?, handoff_at = ifnull(handoff_at, ?) WHERE id = ?', b.status, b.status === 'failed' ? clean([[b.stage, b.error_code ?? b.code].filter(Boolean).join('/'), b.message].filter(Boolean).join(': ') + (b.retryable === false ? ' (not retryable)' : ''), 200) : null, now(), s.id);
     return c.json({ ok: true, session_id: s.id, scan_status: s.read_at ? 'completed' : b.status });
   });
 
@@ -383,7 +396,7 @@ export function createApp(q = openDb()) {
     const answers = new Map(q.all('SELECT question, answer, ts FROM survey_answers WHERE session_id = ?', s.id).map(r => [r.question, r]));
     return c.json({
       session: s, scores: q.all('SELECT axis, score FROM session_scores WHERE session_id = ?', s.id),
-      recs: q.all(`SELECT x.rank, x.reason_axis, x.reason_score, x.reason_text, ${name} FROM recommendations x ${join} WHERE x.session_id = ? ORDER BY x.rank`, s.id),
+      recs: q.all(`SELECT x.rank, x.reason_axis, x.reason_score, x.reason_text, x.reasons, ${name} FROM recommendations x ${join} WHERE x.session_id = ? ORDER BY x.rank`, s.id),
       exclusions: q.all(`SELECT x.reason_text, ${name} FROM exclusions x ${join} WHERE x.session_id = ?`, s.id), events: ev,
       // 개인정보는 관리자 권한에서만 내려간다(스태프 API · 리포트에는 없다)
       profile: s.visitor_id ? q.get('SELECT id, nickname, age, email, marketing_opt_in, pii_deleted_at FROM visitors WHERE id = ?', s.visitor_id) || null : null,

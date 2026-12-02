@@ -1,0 +1,302 @@
+openapi: 3.1.0
+info:
+  title: K-SYNC Pop-up CRM — Scan Integration API
+  version: 1.0.0
+  description: |
+    얼굴 스캔 · 분석 · 추천 서비스가 결과를 CRM에 넘기는 API. 실제 구현(server/index.js)과 같은 내용이다.
+    흐름 · 재시도 규칙 · 테스트 방법은 docs/INTEGRATION_GUIDE.md 참고.
+servers:
+  - url: http://localhost:8787
+    description: 로컬 실행. 배포 주소가 정해지면 바꾼다.
+security:
+  - IngestKey: []
+tags:
+  - name: Scan integration
+paths:
+  /api/ingest/catalog:
+    get:
+      tags: [Scan integration]
+      summary: 제품 · 브랜드 목록 (추천에 쓸 제품 코드 확인)
+      responses:
+        '200':
+          description: 등록된 제품. 실전 모드에서는 [TEST] 브랜드 제품이 빠진다.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mode: { $ref: '#/components/schemas/Env' }
+                  products:
+                    type: array
+                    items: { $ref: '#/components/schemas/Product' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/ingest/session/{session_id}:
+    get:
+      tags: [Scan integration]
+      summary: 세션의 설문 응답 조회 (개인정보 없음)
+      parameters:
+        - { name: session_id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 설문 응답과 진행 상태
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionContext' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/ingest/scan-status:
+    post:
+      tags: [Scan integration]
+      summary: 스캔 시작 · 실패 알림
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScanStatus' }
+            example: { session_id: 03eb8fbfe67ecc053c, status: failed, stage: analysis, error_code: NO_FACE, message: No face found in frame, retryable: true }
+      responses:
+        '200':
+          description: 기록됨. 이미 분석 결과가 있는 세션은 scan_status가 completed로 돌아온다.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  session_id: { type: string }
+                  scan_status: { type: string, enum: [started, failed, completed] }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/ingest/read:
+    post:
+      tags: [Scan integration]
+      summary: 피부 분석 결과 저장 (세션당 덮어쓰기)
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScanResult' }
+            example:
+              session_id: 03eb8fbfe67ecc053c
+              schema_version: skin.v1
+              model_version: model-2026-12
+              scores: { hydration: 48, barrier: 55, redness: 61, brightness: 77, pigmentation: 80, texture: 72, congestion: 81, pores: 70, oiliness: 83, blemishes: 79, wrinkles: 84, elasticity: 82, eye: 76, dark_circles: 74, puffiness: 88 }
+              concerns: [{ axis: hydration, priority: 1 }, { axis: barrier, priority: 2 }]
+              ai_age_range: 25-29
+              skin_type: dry
+              sync_score: 71
+              analyzed_at: '2026-12-05T18:04:12Z'
+      responses:
+        '200':
+          description: 저장됨
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  session_id: { type: string }
+                  top_axis: { $ref: '#/components/schemas/Axis' }
+                  concerns: { type: array, items: { $ref: '#/components/schemas/Axis' } }
+                  scores_saved: { type: integer }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/ingest/recommendations:
+    post:
+      tags: [Scan integration]
+      summary: 추천 · 제외 제품 저장 (세션당 덮어쓰기)
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Recommendations' }
+            example:
+              session_id: 03eb8fbfe67ecc053c
+              algorithm_version: reco-2026-12
+              items:
+                - { product_code: TEST-SODAM-ESSENCE, brand_code: TEST-SODAM, rank: 1, reason_axis: hydration, reason_score: 48, reason_text: Hydration read 48 — a water-light essence to bring moisture back first. }
+              excluded:
+                - { product_code: TEST-DALBIT-GLOW, reason_text: 'Held back: vitamin C can sting while the barrier reads under 55.' }
+              recommended_at: '2026-12-05T18:04:13Z'
+      responses:
+        '200':
+          description: 저장됨. 저장하지 못한 제품은 rejected에 사유와 함께 나온다(나머지는 저장).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  session_id: { type: string }
+                  saved: { type: integer }
+                  excluded_saved: { type: integer }
+                  unknown_products: { type: array, items: { type: string } }
+                  rejected:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        product_code: { type: [string, 'null'] }
+                        product_id: { type: [integer, string, 'null'] }
+                        reason: { type: string, enum: [not_registered, brand_mismatch, test_product_in_live] }
+                  qr_base: { type: string, description: '제품 QR 링크의 앞부분. {qr_base}{제품코드}?s={session_id}' }
+                  session_code: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    IngestKey: { type: apiKey, in: header, name: x-ksync-key, description: 관리자 화면 → 설정의 연동 키 }
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 권장. 같은 키 + 같은 본문은 처음 응답을 다시 돌려주고(idempotent-replay 헤더), 같은 키 + 다른 본문은 409.
+      schema: { type: string, maxLength: 120 }
+  responses:
+    Error:
+      description: 오류
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: { type: string, examples: [unknown session] }
+              code: { type: string, examples: [UNKNOWN_SESSION] }
+              retryable: { type: boolean }
+  schemas:
+    Env: { type: string, enum: [test, live] }
+    Axis:
+      type: string
+      enum: [hydration, barrier, redness, brightness, pigmentation, texture, congestion, pores, oiliness, blemishes, wrinkles, elasticity, eye, dark_circles, puffiness]
+    Score: { type: number, minimum: 0, maximum: 100, description: 높을수록 좋음. 범위를 벗어나면 0–100으로 맞춘다. }
+    Product:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        brand_id: { type: integer }
+        brand_code: { type: string }
+        brand: { type: string }
+        role_axes: { type: [string, 'null'], description: 쉼표로 구분한 피부 항목 키 }
+        key_ingredients: { type: [string, 'null'] }
+        volume: { type: [string, 'null'] }
+        price_usd: { type: [number, 'null'] }
+        shelf_cell: { type: [string, 'null'] }
+        is_test: { type: integer, enum: [0, 1] }
+        qr_url: { type: string }
+    SessionContext:
+      type: object
+      properties:
+        session_id: { type: string }
+        visitor_id: { type: [string, 'null'] }
+        code: { type: string }
+        env: { $ref: '#/components/schemas/Env' }
+        source: { type: string, enum: [onboarding, booth] }
+        stage: { type: string, enum: [onboarding_started, consent_completed, profile_completed, survey_completed, scan_pending, scan_completed, recommendation_completed, experience_completed] }
+        scan_status: { type: [string, 'null'], enum: [pending, started, completed, failed, null] }
+        self_reported:
+          type: object
+          properties:
+            age_group: { type: [string, 'null'], enum: [10s, 20s, 30s, 40s, 50+, null] }
+            gender: { type: [string, 'null'], enum: [female, male, other, null] }
+        survey:
+          type: object
+          properties:
+            skin_type: { type: string, enum: [dry, oily, combination, normal, unsure] }
+            concerns: { type: array, maxItems: 3, items: { type: string, enum: [hydration, redness, blemishes, pores, oiliness, pigmentation, brightness, wrinkles, elasticity, texture, dark_circles, barrier] } }
+            sensitivity: { type: string, enum: [low, medium, high, very_high] }
+            avoid: { type: array, items: { type: string, enum: [fragrance, alcohol, essential_oils, retinoids, acids, none] } }
+            routine: { type: string, enum: [minimal, moderate, full] }
+        survey_version: { type: [string, 'null'] }
+    ScanStatus:
+      type: object
+      required: [session_id, status]
+      properties:
+        session_id: { type: string }
+        status: { type: string, enum: [started, failed] }
+        stage: { type: string }
+        error_code: { type: string, description: code로 보내도 된다 }
+        message: { type: string }
+        retryable: { type: boolean }
+    ScanResult:
+      type: object
+      required: [session_id, scores]
+      description: 얼굴 이미지는 보내지 않는다(보내도 저장하지 않는다).
+      properties:
+        session_id: { type: string }
+        scores:
+          type: object
+          minProperties: 1
+          description: 15개 항목. 일부만 보내도 된다. 값은 숫자 또는 { value } 객체.
+          propertyNames: { $ref: '#/components/schemas/Axis' }
+          additionalProperties: { $ref: '#/components/schemas/Score' }
+        concerns:
+          type: array
+          description: 별칭 priority_concerns [{ metric, rank }]
+          items:
+            oneOf:
+              - { $ref: '#/components/schemas/Axis' }
+              - type: object
+                required: [axis]
+                properties:
+                  axis: { $ref: '#/components/schemas/Axis' }
+                  priority: { type: integer, minimum: 1 }
+        ai_age_range: { type: [string, integer], description: 'AI 추정 나이. "25-29", "30s", 27. 별칭 estimated_age_band' }
+        skin_type: { type: string }
+        sync_score: { type: integer }
+        schema_version: { type: string, description: mock으로 시작하면 실전 세션에서 422 }
+        model_version: { type: string }
+        analyzed_at: { type: string, format: date-time }
+        sample: { type: boolean, description: 실제 측정이 아닌 예시 결과. 집계에서 뺀다. }
+    RecommendationItem:
+      type: object
+      description: product_code 또는 product_id 중 하나는 필수
+      properties:
+        product_code: { type: string }
+        product_id: { type: [integer, string] }
+        brand_code: { type: string, description: 보내면 제품의 브랜드와 맞는지 검사. 별칭 brand_id }
+        rank: { type: integer, minimum: 1 }
+        reason_axis: { $ref: '#/components/schemas/Axis' }
+        reason_score: { type: integer }
+        reason_text: { type: string, maxLength: 400 }
+        reasons:
+          type: array
+          maxItems: 6
+          items:
+            type: object
+            properties:
+              axis: { $ref: '#/components/schemas/Axis' }
+              score: { type: integer }
+              reason_code: { type: string }
+    Recommendations:
+      type: object
+      required: [session_id, items]
+      properties:
+        session_id: { type: string }
+        items: { type: array, maxItems: 12, items: { $ref: '#/components/schemas/RecommendationItem' } }
+        excluded:
+          type: array
+          maxItems: 12
+          description: 별칭 excluded_items
+          items:
+            type: object
+            properties:
+              product_code: { type: string }
+              product_id: { type: [integer, string] }
+              reason_text: { type: string, maxLength: 400 }
+        no_recommendation_reason: { type: string }
+        algorithm_version: { type: string }
+        recommended_at: { type: string, format: date-time }

@@ -88,7 +88,7 @@ const screens = {
       <label class="field"><span>Your age</span><input name="age" class="short" inputmode="numeric" pattern="[0-9]*" maxlength="3" autocomplete="off" placeholder="e.g. 29" value="${esc(S.profile.age)}"></label>
       <div class="field"><span id="g-label">Gender</span><div class="opts g2" role="group" aria-labelledby="g-label">${GENDERS.map(([v, l]) => `<button type="button" class="o" data-g="${v}" aria-pressed="${S.profile.gender === v}">${l}</button>`).join('')}</div></div>
       <label class="field"><span>Email ${cfg.email_required ? '' : '<span style="font-weight:400;color:var(--muted)">(optional)</span>'}</span><input name="email" type="email" inputmode="email" maxlength="160" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="you@example.com" value="${esc(S.profile.email)}">
-        <small>We’ll only use it to send your skin results and picks after the pop-up${S.consent.marketing_email ? ', plus the K-beauty updates you signed up for' : ''}. ${cfg.email_required ? '' : 'Leave it blank to skip.'}</small></label>
+        <small>We’ll use it to send your skin results and picks after the pop-up${S.consent.marketing_email ? ', plus the K-beauty updates you signed up for' : '. No marketing emails unless you opted in'}. ${cfg.email_required ? '' : 'Leave it blank to skip.'}</small></label>
       <div class="actions two"><button type="button" class="btn ghost" data-back>Back</button><button class="btn" ${S.busy ? 'disabled' : ''}>Continue</button></div>
       <p class="err" role="alert">${esc(S.err)}</p>
     </form>`),
@@ -205,8 +205,8 @@ function bind() {
     if (!p.nickname.trim()) return fail('Add a nickname so we know what to call you.');
     if (!/^\d{1,3}$/.test(p.age.trim()) || age < 1 || age > 120) return fail('Enter your age as a number.');
     if (!p.gender) return fail('Pick a gender option. “Prefer not to say” works too.');
-    if (p.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(p.email.trim())) return fail('That email doesn’t look right. Fix it or leave it blank.');
     if (!p.email.trim() && cfg.email_required) return fail('Add your email so we can send your results.');
+    if (p.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(p.email.trim())) return fail(cfg.email_required ? 'That email doesn’t look right. Give it another look.' : 'That email doesn’t look right. Fix it or leave it blank.');
     S.busy = true; S.err = ''; render();
     const r = await call('/v/onboarding/profile', p);
     if (sessionLost(r)) return expired();

@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS survey_answers (
   PRIMARY KEY (session_id, question));
 -- 외부 서비스가 같은 요청을 다시 보냈을 때 처음 응답을 그대로 돌려주기 위한 기록
 CREATE TABLE IF NOT EXISTS idempotency (
-  key TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL,
+  key TEXT NOT NULL, path TEXT NOT NULL, body_hash TEXT, status INTEGER NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL,
   PRIMARY KEY (key, path));
 
 CREATE TABLE IF NOT EXISTS report_notes (
@@ -100,7 +100,9 @@ const SESSION_COLUMNS = {
   scan_status: 'TEXT', scan_error: 'TEXT',                           // pending | started | completed | failed
   self_age_group: 'TEXT', gender_self: 'TEXT',                       // 직접 입력한 값. age_group은 AI 추정값으로 따로 둔다
   concerns: 'TEXT', survey_version: 'TEXT',
+  scan_schema_version: 'TEXT', scan_model_version: 'TEXT', rec_algorithm_version: 'TEXT', rec_none_reason: 'TEXT',   // 스캔 서비스가 알려 준 버전 · 추천 없음 사유
 };
+const MORE_COLUMNS = { recommendations: { reasons: 'TEXT' }, idempotency: { body_hash: 'TEXT' } };
 
 export const now = () => new Date().toISOString();
 export const hashPassword = (pw, salt = randomBytes(16).toString('hex')) =>
@@ -122,7 +124,7 @@ const DEFAULT_SETTINGS = {
   utm_campaign: 'sf-popup-2026-12-05',
   consent_version: '2026-12-05.v1',
   scan_url: '',                       // 얼굴 스캔 서비스 주소. 비어 있으면 테스트 모드에서는 모의 스캔 화면으로 간다
-  email_required: '0',                // 1이면 이메일 없이 다음으로 넘어갈 수 없다
+  email_required: '1',                // 1이면 이메일 없이 다음으로 넘어갈 수 없다
   min_age: '18',
   idle_seconds: '120',                // 방문객 화면을 이 시간 동안 건드리지 않으면 초기화
 };
@@ -135,6 +137,10 @@ export function openDb(path = process.env.DB_PATH || './data/ksync.db') {
   const have = new Set(db.prepare('PRAGMA table_info(sessions)').all().map(r => r.name));
   for (const [col, type] of Object.entries(SESSION_COLUMNS)) if (!have.has(col)) db.exec(`ALTER TABLE sessions ADD COLUMN ${col} ${type}`);
   db.exec('CREATE INDEX IF NOT EXISTS sessions_visitor ON sessions(visitor_id)');
+  for (const [table, cols] of Object.entries(MORE_COLUMNS)) {
+    const got = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(r => r.name));
+    for (const [col, type] of Object.entries(cols)) if (!got.has(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
+  }
 
   const q = {
     all: (sql, ...p) => db.prepare(sql).all(...p),

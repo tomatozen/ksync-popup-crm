@@ -6,6 +6,16 @@
 - 얼굴 이미지는 CRM으로 보내지 마세요. 보내도 저장하지 않습니다.
 - 방문객 동의 문구에 "사진은 분석에만 쓰고 저장하지 않는다"고 적혀 있습니다. **스캔 서비스도 얼굴 원본 이미지를 저장하지 않아야** 이 문구가 사실이 됩니다.
 
+> 이 문서가 연동의 기준입니다. 앞서 돌았던 `K-SYNC_CRM_API_Contract_v1` 초안(`/api/v1/…`, handoff 토큰, `scan_job_id`)은 실제 코드를 보기 전에 쓴 제안이라 **주소 · 인증 방식은 이 문서를 따릅니다.** 다만 그 초안의 필드 이름(`priority_concerns`, `estimated_age_band`, `excluded_items`, `reasons[]` 등)으로 보내도 받도록 해 두었습니다(5장 참고). 같은 내용의 OpenAPI는 [`docs/openapi.yaml`](openapi.yaml)입니다.
+
+## 0. 담당 범위
+
+| 담당 | 범위 |
+|---|---|
+| CRM · 방문객 화면 (이 저장소) | 방문객 UI, 동의 · 기본 정보 · 설문 저장, 세션 발급, 스캔으로 넘기기, 결과 수신 API, 방문객 여정 · 브랜드 리포트 |
+| 얼굴 스캔 서비스 | 세션 ID 수신, 얼굴 스캔 · 분석 · 추천 실행, 결과 API 호출, 재시도 · 실패 알림, 방문객을 `return_url`로 돌려보내기 |
+| 함께 정할 것 | 배포 주소, 연동 키 전달, 제품 코드 맞추기, 테스트 일정 (8장 체크리스트) |
+
 ## 1. 전체 흐름
 
 ```
@@ -61,22 +71,27 @@ Welcome → 동의 → 기본 정보 → 설문 5단계
 
 ### 중복 방지 · 재시도
 
-- 모든 POST에 `Idempotency-Key: <UUID>` 헤더를 붙이세요. 같은 키로 다시 온 요청은 처리하지 않고 **처음 응답을 그대로** 돌려줍니다(응답 헤더 `idempotent-replay: true`, 48시간 보관).
+- 모든 POST에 `Idempotency-Key: <UUID>` 헤더를 붙이세요. 같은 키 + 같은 본문으로 다시 온 요청은 처리하지 않고 **처음 응답을 그대로** 돌려줍니다(응답 헤더 `idempotent-replay: true`, 48시간 보관). 같은 키에 **다른 본문**이 오면 `409`로 거절합니다.
+- 결과 전송은 스캔 서비스의 **서버**에서 하고, 실패한 요청은 잠시 보관했다가 다시 보내는 것을 권장합니다. 보관하는 내용에 얼굴 이미지를 넣지 마세요. CRM 저장이 확인되기 전에는 방문객을 `return_url`로 돌려보내지 않는 편이 안전합니다.
 - 키 없이 다시 보내도 안전합니다. `read`와 `recommendations`는 세션당 **덮어쓰기**라서 여러 번 보내도 한 번 보낸 것과 결과가 같습니다.
 - 재시도 기준: 연결 실패 또는 `5xx` → 같은 키로 0.5초, 1초, 2초, 4초 간격 최대 4회. `4xx`는 요청이 잘못된 것이므로 재시도하지 말고 고쳐서 보내세요.
 - `read`는 성공했는데 `recommendations`가 실패해도 `read` 결과는 남습니다. `recommendations`만 다시 보내면 됩니다.
 
 ### 오류 응답
 
-모든 오류는 `{ "error": "<사유>" }` 형태입니다.
+```json
+{ "error": "unknown session", "code": "UNKNOWN_SESSION", "retryable": false }
+```
 
-| 상태 | `error` | 뜻 · 조치 |
+| 상태 | `code` | 뜻 · 조치 |
 |---|---|---|
-| 401 | `invalid ingest key` | 연동 키 확인 |
-| 404 | `unknown session` | 없는 세션이거나 **필수 동의 전** 세션. 결과를 받지 않습니다 |
-| 400 | `scores required` | `scores`에 유효한 항목이 하나도 없음 |
-| 400 | `status must be started \| failed` | `scan-status`의 값 오류 |
-| 500 | `서버 오류가 발생했습니다.` | 같은 키로 재시도 |
+| 401 | `INVALID_INGEST_KEY` | 연동 키 확인 |
+| 404 | `UNKNOWN_SESSION` | 없는 세션이거나 **필수 동의 전** 세션. 결과를 받지 않습니다 |
+| 400 | `SCORES_REQUIRED` | `scores`에 유효한 항목이 하나도 없음 |
+| 400 | `STATUS_MUST_BE_STARTED_FAILED` | `scan-status`의 값 오류 |
+| 409 | `IDEMPOTENCY_KEY_REUSED_WITH_A_DIFFERENT_PAYLOAD` | 같은 키에 다른 본문. 새 키를 쓰세요 |
+| 422 | `MOCK_DATA_IS_NOT_ACCEPTED_FOR_LIVE_SESSIONS` | 실전 세션에 `mock…` 버전의 결과를 보냄 |
+| 500 | (없음) | `retryable`로 보고 같은 키로 재시도 |
 
 ## 5. API
 
@@ -121,7 +136,9 @@ Welcome → 동의 → 기본 정보 → 설문 5단계
 |---|---|---|
 | `session_id` | ✔ | |
 | `status` | ✔ | `started` 또는 `failed` |
-| `error_code` | | 실패 사유 코드 (예: `NO_FACE`, `CAMERA_DENIED`, `TIMEOUT`) |
+| `error_code` | | 실패 사유 코드 (예: `NO_FACE`, `CAMERA_DENIED`, `TIMEOUT`). `code`로 보내도 됩니다 |
+| `stage` | | 어느 단계에서 실패했는지 (예: `capture`, `analysis`, `recommendation`) |
+| `retryable` | | `false`면 관리자 화면에 "재시도 불가"로 표시 |
 | `message` | | 사람이 읽는 설명. 관리자 화면에 표시됩니다 |
 
 ```json
@@ -139,12 +156,15 @@ Welcome → 동의 → 기본 정보 → 설문 5단계
 |---|---|---|
 | `session_id` | ✔ | |
 | `scores` | ✔ | 15개 항목 점수(0–100, 높을수록 좋음). `{ "hydration": 48 }` 또는 `{ "hydration": { "value": 48 } }` 둘 다 받습니다. 일부만 보내도 됩니다 |
-| `concerns` | | 주요 고민과 우선순위. `[{ "axis": "hydration", "priority": 1 }]` 또는 `["hydration", "barrier"]`. 생략하면 CRM이 1순위만 채웁니다(가중치 × 부족분) |
-| `ai_age_range` | | AI 추정 나이. `"25-29"`, `"30s"`, `27` 모두 가능. 10살 단위(`10s`–`50+`)로 저장합니다. 방문객이 직접 입력한 나이와 **따로** 보관됩니다 |
+| `concerns` | | 주요 고민과 우선순위. `[{ "axis": "hydration", "priority": 1 }]` 또는 `["hydration", "barrier"]`. 생략하면 CRM이 1순위만 채웁니다(가중치 × 부족분). 별칭: `priority_concerns: [{ "metric", "rank" }]` |
+| `ai_age_range` | | AI 추정 나이. `"25-29"`, `"30s"`, `27` 모두 가능. 10살 단위(`10s`–`50+`)로 저장합니다. 방문객이 직접 입력한 나이와 **따로** 보관됩니다. 별칭: `estimated_age_band` (`teens` `20s` … `50_plus`) |
+| `schema_version` `model_version` | | 점수 규격 · 분석 모델 버전. 방문객 상세에 표시됩니다. `mock`으로 시작하는 값은 실전 세션에서 `422`로 거절합니다 |
 | `skin_type` | | AI가 본 피부 타입(자유 문자열) |
 | `sync_score` | | 종합 점수 |
 | `analyzed_at` | | 분석 완료 시각 |
 | `sample` | | `true`면 실제 측정이 아닌 예시 결과. 집계에서 뺍니다 |
+
+분석에 실패했을 때 0점이나 임의 값으로 채워 보내지 마세요. `scan-status: failed`를 보냅니다.
 
 점수 키: `hydration` `barrier` `redness` `brightness` `pigmentation` `texture` `congestion` `pores` `oiliness` `blemishes` `wrinkles` `elasticity` `eye` `dark_circles` `puffiness`
 
@@ -162,14 +182,19 @@ Welcome → 동의 → 기본 정보 → 설문 5단계
 |---|---|---|
 | `session_id` | ✔ | |
 | `items[]` | ✔ | 추천 제품(최대 12개). 추천이 없으면 빈 배열 |
-| `items[].product_code` | ✔* | CRM 제품 코드. *대신 `product_id`(숫자)를 써도 됩니다 |
-| `items[].brand_code` | | 보내면 제품의 브랜드와 맞는지 검사합니다(권장) |
+| `items[].product_code` | ✔* | CRM 제품 코드. *대신 `product_id`를 써도 됩니다(숫자면 CRM 제품 id, 문자열이면 제품 코드로 봅니다) |
+| `items[].brand_code` | | 보내면 제품의 브랜드와 맞는지 검사합니다(권장). 별칭: `brand_id`(숫자 id 또는 브랜드 코드) |
 | `items[].rank` | | 추천 순위(1부터). 생략하면 배열 순서 |
 | `items[].reason_axis` | | 추천 사유가 된 피부 항목 키 — **브랜드 리포트의 "추천 사유 분포"가 이 값으로 만들어집니다** |
 | `items[].reason_score` | | 그 항목의 점수 |
+| `items[].reasons[]` | | 사유가 여러 개일 때. `[{ "axis"(또는 "metric"), "score", "reason_code" }]`. 첫 번째가 대표 사유(`reason_axis`)가 되고 전체는 그대로 보관합니다 |
 | `items[].reason_text` | | 방문객에게 보여 준 사유 문장(400자 이내) |
-| `excluded[]` | | 추천에서 뺀 제품. `product_code`(또는 `product_id`), `reason_text` |
+| `excluded[]` | | 추천에서 뺀 제품. `product_code`(또는 `product_id`), `reason_text`. 별칭: `excluded_items` |
+| `no_recommendation_reason` | | `items`가 비었을 때 그 이유 |
+| `algorithm_version` | | 추천 로직 버전 |
 | `recommended_at` | | 추천 완료 시각 |
+
+추천 순위는 스캔 서비스가 정한 그대로 저장합니다. CRM은 순위를 바꾸거나 다시 계산하지 않습니다.
 
 요청 예: [`docs/mock/recommendations.json`](mock/recommendations.json)
 
@@ -196,7 +221,7 @@ CRM 방문객 메뉴에 표시되는 단계와, 무엇이 그 단계를 만드�
 | Survey Completed | 설문 5문항 모두 저장 |
 | Scan Pending | 스캔으로 넘어감(또는 `scan-status: started`). 실패하면 여기에 "스캔 실패" 표시 |
 | Scan Completed | **`/api/ingest/read` 성공** |
-| Recommendation Completed | **`/api/ingest/recommendations`로 1개 이상 저장** |
+| Recommendation Completed | **`/api/ingest/recommendations` 성공** (추천 0개 + `no_recommendation_reason`도 포함) |
 | Experience Completed | 샘플 · 구매 · 반응 기록이 있거나 방문객이 Done을 누름 |
 
 ## 7. 테스트
@@ -221,7 +246,39 @@ CRM 방문객 메뉴에 표시되는 단계와, 무엇이 그 단계를 만드�
 
 자동 검사: `npm test` (`test/onboarding.test.js`가 이 문서의 흐름 전체를 확인합니다)
 
+### 확인 시나리오
+
+| ID | 시나리오 | 기대 결과 | 자동 테스트 |
+|---|---|---|---|
+| T01 | 필수 동의 없이 기본 정보 · 결과 전송 | 거절, 개인정보 저장 없음 | ✔ |
+| T02 | 설문 중간에 이탈 | 답한 문항까지 방문객 상세에 보임 | ✔ |
+| T03 | 설문 완료 후 스캔으로 이동 | 주소에 `session_id` · `visitor_id` · `return_url` | ✔ |
+| T04 | 점수 15개 + 추천 전송 | 같은 방문객 기록에 붙음, 새 방문객 생기지 않음 | ✔ |
+| T05 | 같은 결과 두 번 전송 | 분석 · 추천 건수 그대로 | ✔ |
+| T06 | 없는 제품 코드 / 브랜드 불일치 | 그 제품만 빼고 저장, `rejected`로 알림 (초안의 "전체 거절"과 다름) | ✔ |
+| T07 | 틀린 연동 키 | 401 | ✔ |
+| T08 | 스캔 실패 후 다시 스캔 | 설문 보존, 같은 세션에 결과 저장, 중복 집계 없음 | ✔ |
+| T09 | 공식몰 클릭만 있고 구매 미확인 | 클릭만 집계, 구매는 브랜드 확인분만 | ✔ (`flow.test.js`) |
+| T10 | 브랜드 PDF · CSV | 개인정보 없음, 5명 미만 구간 통합 | ✔ |
+| T11 | 실전 세션에 `mock…` 결과 | 422 | ✔ |
+| T12 | 체험 종료 후 다음 방문객 | 새 세션, 앞사람 정보 노출 없음 | ✔ |
+
+## 8. 리포트에 어떻게 반영되나
+
+- **AI 체험 고객** = 분석 결과(`read`)까지 받은 세션 수. `sample: true`는 뺍니다.
+- **브랜드 추천 고객** = 그 브랜드 제품을 1개 이상 추천받은 세션 수. 한 세션에 여러 제품이 추천되므로 제품별 합계와 다를 수 있습니다.
+- **제품별 추천 비율** = 그 제품을 추천받은 세션 ÷ AI 체험 고객. 1순위 건수는 따로 셉니다.
+- **피부 고민 분포** = 분석 결과의 1순위 고민 기준. 설문의 자가 응답과 섞지 않습니다.
+- **연령대** = AI 추정값(`ai_age_range`). 직접 입력한 나이는 따로 보관합니다. **성별** = 직접 고른 값만.
+- QR · 클릭 · 샘플 · 구매는 CRM이 직접 기록합니다. 세션을 모르는 기록은 "미연결"로 따로 셉니다.
+- 온라인 구매는 브랜드사가 확인해 준 수치만 합산합니다. 클릭을 구매로 치지 않습니다.
+- 브랜드에는 익명 집계만 나가고 5명 미만 구간은 묶습니다. 테스트와 실전은 섞이지 않습니다.
+
 ### 실전 전 확인
+
+- [ ] CRM 공개 주소와 스캔 서비스 주소를 정했다
+- [ ] 연동 키를 안전한 경로로 전달했다 (메신저 공개 채널 · 저장소에 올리지 않기)
+- [ ] 동의 문구, 18세 이상 운영, 보관 기간, 삭제 요청 절차를 확정했다
 
 - [ ] 실제 브랜드 · 제품을 CRM에 등록하고, 추천 카탈로그의 제품 코드를 `GET /api/ingest/catalog`와 맞췄다
 - [ ] 설정에 스캔 서비스 주소를 넣었고, 스캔 후 `return_url`로 돌아온다

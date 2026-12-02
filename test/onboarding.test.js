@@ -55,7 +55,8 @@ test('단계마다 저장되고 진행 상태가 순서대로 올라간다', asy
   assert.equal(await stage(s.session_id), 'consent_completed');
 
   assert.equal((await v('POST', '/v/onboarding/profile', { nickname: 'Jay', age: 27, gender: 'prefer_not', email: 'not-an-email' })).json.error, 'email_invalid');
-  assert.equal((await v('POST', '/v/onboarding/profile', { nickname: 'Jay', age: 27, gender: 'prefer_not' })).res.status, 200);   // 이메일은 선택
+  assert.equal((await v('POST', '/v/onboarding/profile', { nickname: 'Jay', age: 27, gender: 'prefer_not' })).json.error, 'email_required');   // 이메일은 필수
+  assert.equal((await v('POST', '/v/onboarding/profile', { nickname: 'Jay', age: 27, gender: 'prefer_not', email: 'jay@example.com' })).res.status, 200);
   assert.equal(await stage(s.session_id), 'profile_completed');
 
   assert.equal((await v('POST', '/v/onboarding/survey', { question: 'concerns', answer: ['a', 'b'] })).res.status, 400);
@@ -73,7 +74,7 @@ test('단계마다 저장되고 진행 상태가 순서대로 올라간다', asy
   assert.equal(u.searchParams.get('session_id'), s.session_id); assert.equal(u.searchParams.get('visitor_id'), s.visitor_id); assert.ok(u.searchParams.get('return_url').endsWith('/start/?done=1'));
   d = await detail(s.session_id);
   assert.equal(d.stages.current, 'scan_pending');
-  assert.deepEqual([d.profile.nickname, d.profile.age, d.profile.email, d.session.gender, d.session.gender_self, d.session.self_age_group], ['Jay', 27, null, null, 'prefer_not', '20s']);
+  assert.deepEqual([d.profile.nickname, d.profile.age, d.profile.email, d.session.gender, d.session.gender_self, d.session.self_age_group], ['Jay', 27, 'jay@example.com', null, 'prefer_not', '20s']);
   assert.deepEqual(d.consents.map(c => [c.item, c.granted]), [['privacy', 1], ['face_analysis', 1], ['brand_report', 1], ['marketing_email', 0]]);
   assert.ok(d.consents.every(c => c.version === q.setting('consent_version') && c.ts));
 });
@@ -105,8 +106,11 @@ test('스캔이 실패해도 앞 단계 데이터는 남고, 다시 받으면 �
   const r1 = await ingest('read', read, { 'idempotency-key': 'scan-1' });
   assert.equal(r1.res.status, 200); assert.deepEqual(r1.json.concerns, ['hydration', 'barrier']);
   // 같은 키로 다시 보내면 처리하지 않고 처음 응답을 돌려준다
-  const r2 = await ingest('read', { ...read, scores: { hydration: 1 } }, { 'idempotency-key': 'scan-1' });
+  const r2 = await ingest('read', read, { 'idempotency-key': 'scan-1' });
   assert.equal(r2.res.headers.get('idempotent-replay'), 'true'); assert.deepEqual(r2.json, r1.json);
+  // 같은 키에 다른 내용이면 거절한다
+  const r3 = await ingest('read', { ...read, scores: { hydration: 1 } }, { 'idempotency-key': 'scan-1' });
+  assert.equal(r3.res.status, 409); assert.equal(r3.json.code, 'IDEMPOTENCY_KEY_REUSED_WITH_A_DIFFERENT_PAYLOAD'); assert.equal(r3.json.retryable, false);
 
   const recs = { session_id: s.session_id, items: [
     { product_code: 'TEST-SODAM-ESSENCE', brand_code: 'TEST-SODAM', rank: 1, reason_axis: 'hydration', reason_score: 48, reason_text: 'Hydration read 48.' },
@@ -165,6 +169,27 @@ test('모의 스캔 전체 흐름: 입력 → 설문 → 스캔 → 추천 → Q
   assert.equal((await v('POST', '/v/onboarding/survey', { question: 'routine', answer: 'full' })).res.status, 409);
 });
 
+test('계약서 초안의 필드 이름도 받는다 · 버전 · 여러 사유 · 추천 없음', async () => {
+  const v = jar(); const s = await onboard(v);
+  const r = (await ingest('read', { session_id: s.session_id, schema_version: 'skin.v1', model_version: 'm-2', scores: { hydration: 46, brightness: 52, barrier: 60 },
+    priority_concerns: [{ metric: 'brightness', rank: 2 }, { metric: 'hydration', rank: 1 }], estimated_age_band: '50_plus' })).json;
+  assert.deepEqual(r.concerns, ['hydration', 'brightness']);
+  const pid = q.get("SELECT id, brand_id FROM products WHERE code = 'TEST-SODAM-ESSENCE'");
+  let rr = (await ingest('recommendations', { session_id: s.session_id, algorithm_version: 'reco-3', items: [
+    { product_id: 'TEST-SODAM-ESSENCE', brand_id: 'TEST-SODAM', rank: 1, reasons: [{ metric: 'hydration', score: 46, reason_code: 'low_score' }, { metric: 'brightness', score: 52, reason_code: 'low_score' }], reason_text: 'Hydration is low.' },
+    { product_id: pid.id, brand_id: pid.brand_id + 999, rank: 2 } ],
+    excluded_items: [{ product_id: 'TEST-DALBIT-GLOW', reason_text: 'Held back.' }] })).json;
+  assert.equal(rr.saved, 1); assert.equal(rr.excluded_saved, 1); assert.equal(rr.rejected[0].reason, 'brand_mismatch');
+  let d = await detail(s.session_id);
+  assert.deepEqual([d.session.age_group, d.session.scan_schema_version, d.session.scan_model_version, d.session.rec_algorithm_version], ['50+', 'skin.v1', 'm-2', 'reco-3']);
+  assert.deepEqual([d.recs[0].reason_axis, d.recs[0].reason_score, JSON.parse(d.recs[0].reasons).length], ['hydration', 46, 2]);
+  rr = (await ingest('recommendations', { session_id: s.session_id, items: [], no_recommendation_reason: 'All scores above baseline' })).json;
+  d = await detail(s.session_id);
+  assert.equal(rr.saved, 0); assert.equal(d.session.rec_none_reason, 'All scores above baseline'); assert.equal(d.stages.current, 'recommendation_completed', '추천 0개도 추천 단계는 끝난 것으로 본다');
+  await ingest('scan-status', { session_id: s.session_id, status: 'failed', stage: 'analysis', code: 'SCAN_QUALITY_LOW', retryable: true });
+  assert.equal((await detail(s.session_id)).session.read_at != null, true, '이미 받은 분석 결과는 실패 알림으로 지워지지 않는다');
+});
+
 test('모의 스캔은 실전 세션에서 막힌다 · 실전과 테스트가 섞이지 않는다', async () => {
   await admin('POST', '/api/admin/settings', { mode: 'live' });
   const v = jar(); const s = await onboard(v);
@@ -173,6 +198,7 @@ test('모의 스캔은 실전 세션에서 막힌다 · 실전과 테스트가 �
   assert.equal((await v('POST', '/v/mock-scan', { session_id: s.session_id })).res.status, 403);
   const r = (await ingest('recommendations', { session_id: s.session_id, items: [{ product_code: 'TEST-SODAM-ESSENCE', rank: 1 }] })).json;
   assert.equal(r.saved, 0); assert.equal(r.rejected[0].reason, 'test_product_in_live');
+  assert.equal((await ingest('read', { session_id: s.session_id, schema_version: 'mock.v1', scores: { hydration: 50 } })).res.status, 422);
   const live = (await admin('GET', '/api/admin/visitors?env=live')).json.rows, testRows = (await admin('GET', '/api/admin/visitors?env=test')).json.rows;
   assert.ok(live.some(x => x.id === s.session_id)); assert.ok(!testRows.some(x => x.id === s.session_id));
   await admin('POST', '/api/admin/settings', { mode: 'test' });
